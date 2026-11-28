@@ -1,0 +1,2432 @@
+diff --git a/src-tauri/src/commands/courses.rs b/src-tauri/src/commands/courses.rs
+index bfe3440..7d180d9 100644
+--- a/src-tauri/src/commands/courses.rs
++++ b/src-tauri/src/commands/courses.rs
+@@ -1,7 +1,7 @@
+ use std::path::Path;
+ 
+ use crate::db::{self, DbState, SaveCourseInput};
+-use crate::parser;
++use crate::{local_lessons, local_pdfs, parser};
+ 
+ #[tauri::command]
+ pub async fn parse_course_folder(folder_path: String) -> Result<parser::ParsedCourse, String> {
+@@ -16,28 +16,83 @@ pub async fn import_course(
+     config: SaveCourseInput,
+ ) -> Result<i64, String> {
+     let conn = state.conn.lock().map_err(|e| e.to_string())?;
+-    db::save_parsed_course(&conn, &parsed, &config).map_err(|e| e.to_string())
++    super::primary_folder::import_course_manually(&conn, &parsed, &config).map_err(|e| e.to_string())
+ }
+ 
+ #[tauri::command]
+ pub fn get_courses(state: tauri::State<'_, DbState>) -> Result<Vec<db::Course>, String> {
+-    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+-    db::get_all_courses(&conn).map_err(|e| e.to_string())
++    let mut courses = {
++        let conn = state.conn.lock().map_err(|e| e.to_string())?;
++        db::get_all_courses(&conn).map_err(|e| e.to_string())?
++    };
++    courses.iter_mut().for_each(attach_folder_cover);
++    Ok(courses)
+ }
+ 
+ #[tauri::command]
+ pub fn get_course(state: tauri::State<'_, DbState>, course_id: i64) -> Result<Option<db::Course>, String> {
+-    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+-    db::get_course_by_id(&conn, course_id).map_err(|e| e.to_string())
++    let mut course = {
++        let conn = state.conn.lock().map_err(|e| e.to_string())?;
++        db::get_course_by_id(&conn, course_id).map_err(|e| e.to_string())?
++    };
++    if let Some(course) = &mut course {
++        attach_folder_cover(course);
++    }
++    Ok(course)
+ }
+ 
+ #[tauri::command]
+-pub fn get_course_detail(
++pub async fn get_course_detail(
+     state: tauri::State<'_, DbState>,
++    app: tauri::AppHandle,
+     course_id: i64,
++    refresh_local_files: Option<bool>,
+ ) -> Result<Option<db::CourseDetail>, String> {
+-    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+-    db::get_course_detail(&conn, course_id).map_err(|e| e.to_string())
++    if refresh_local_files != Some(true) {
++        let conn = state.conn.lock().map_err(|e| e.to_string())?;
++        return db::get_course_detail(&conn, course_id).map_err(|e| e.to_string());
++    }
++
++    use rusqlite::OptionalExtension;
++    use tauri::Manager;
++    tauri::async_runtime::spawn_blocking(move || {
++        let state = app.state::<DbState>();
++        let (root, known_videos) = {
++            let conn = state.conn.lock().map_err(|e| e.to_string())?;
++            let root: Option<String> = conn.query_row(
++                "SELECT folder_path FROM courses WHERE id = ?1 AND source_type = 'local'",
++                [course_id],
++                |row| row.get(0),
++            ).optional().map_err(|e| e.to_string())?;
++            let mut stmt = conn.prepare(
++                "SELECT l.video_path FROM lessons l JOIN sections s ON l.section_id = s.id WHERE s.course_id = ?1",
++            ).map_err(|e| e.to_string())?;
++            let known = stmt.query_map([course_id], |row| row.get::<_, String>(0))
++                .map_err(|e| e.to_string())?.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?;
++            (root, known)
++        };
++        if let Some(root) = root {
++            let path = Path::new(&root);
++            let parsed = if path.is_absolute() {
++                parser::parse_folder_for_refresh(path, &known_videos).ok()
++            } else {
++                None
++            };
++            let discovered = local_pdfs::discover(path);
++            let conn = state.conn.lock().map_err(|e| e.to_string())?;
++            if let Some(parsed) = parsed {
++                let has_new_lessons = parsed.sections.iter().flat_map(|section| &section.lessons)
++                    .any(|lesson| !known_videos.contains(&lesson.video_path));
++                if has_new_lessons {
++                    local_lessons::add_missing(&conn, course_id, &parsed).map_err(|e| e.to_string())?;
++                }
++            }
++            local_pdfs::add_missing(&conn, course_id, path, discovered).map_err(|e| e.to_string())
++        } else {
++            let conn = state.conn.lock().map_err(|e| e.to_string())?;
++            db::get_course_detail(&conn, course_id).map_err(|e| e.to_string())
++        }
++    }).await.map_err(|e| e.to_string())?
+ }
+ 
+ #[tauri::command]
+@@ -63,15 +118,22 @@ pub fn reset_course_progress(state: tauri::State<'_, DbState>, course_id: i64) -
+ #[tauri::command]
+ pub fn delete_course(state: tauri::State<'_, DbState>, course_id: i64) -> Result<(), String> {
+     let conn = state.conn.lock().map_err(|e| e.to_string())?;
+-    db::delete_course(&conn, course_id).map_err(|e| e.to_string())
++    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
++    super::primary_folder::exclude_removed_course(&tx, course_id).map_err(|e| e.to_string())?;
++    db::delete_course(&tx, course_id).map_err(|e| e.to_string())?;
++    tx.commit().map_err(|e| e.to_string())
+ }
+ 
+ #[tauri::command]
+ pub fn get_bookmarked_courses(
+     state: tauri::State<'_, DbState>,
+ ) -> Result<Vec<db::Course>, String> {
+-    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+-    db::get_bookmarked_courses(&conn).map_err(|e| e.to_string())
++    let mut courses = {
++        let conn = state.conn.lock().map_err(|e| e.to_string())?;
++        db::get_bookmarked_courses(&conn).map_err(|e| e.to_string())?
++    };
++    courses.iter_mut().for_each(attach_folder_cover);
++    Ok(courses)
+ }
+ 
+ #[tauri::command]
+@@ -138,3 +200,7 @@ pub fn search_content(
+     let conn = state.conn.lock().map_err(|e| e.to_string())?;
+     db::search_content(&conn, &query).map_err(|e| e.to_string())
+ }
++
++fn attach_folder_cover(course: &mut db::Course) {
++    course.thumbnail_path = parser::find_folder_cover(Path::new(&course.folder_path));
++}
+diff --git a/src-tauri/src/commands/mod.rs b/src-tauri/src/commands/mod.rs
+index 2a2c376..66d5772 100644
+--- a/src-tauri/src/commands/mod.rs
++++ b/src-tauri/src/commands/mod.rs
+@@ -2,6 +2,7 @@ mod courses;
+ mod drive;
+ mod lessons;
+ mod notes;
++mod primary_folder;
+ mod resources;
+ mod servers;
+ mod settings;
+@@ -10,6 +11,7 @@ pub use courses::*;
+ pub use drive::*;
+ pub use lessons::*;
+ pub use notes::*;
++pub use primary_folder::*;
+ pub use resources::*;
+ pub use servers::*;
+ pub use settings::*;
+diff --git a/src-tauri/src/commands/primary_folder.rs b/src-tauri/src/commands/primary_folder.rs
+new file mode 100644
+index 0000000..cb264d9
+--- /dev/null
++++ b/src-tauri/src/commands/primary_folder.rs
+@@ -0,0 +1,301 @@
++use std::collections::HashMap;
++use std::fs;
++use std::path::{Path, PathBuf};
++
++use rusqlite::Connection;
++use serde::Serialize;
++use tauri::Manager;
++
++use crate::db::{self, DbState, SaveCourseInput};
++use crate::parser;
++
++const PRIMARY_FOLDER: &str = "primary_course_folder";
++const EXCLUDED_PREFIX: &str = "primary_course_excluded:";
++
++fn local_identity(path: &Path) -> PathBuf {
++    fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
++}
++
++pub(crate) fn exclude_removed_course(conn: &Connection, course_id: i64) -> rusqlite::Result<()> {
++    let Some(root) = db::get_setting(conn, PRIMARY_FOLDER)?.filter(|path| !path.is_empty()) else {
++        return Ok(());
++    };
++    let Some(course) = db::get_course_by_id(conn, course_id)? else {
++        return Ok(());
++    };
++    let path = local_identity(Path::new(&course.folder_path));
++    if path.parent() == Some(Path::new(&root)) {
++        db::set_setting(conn, &format!("{EXCLUDED_PREFIX}{}", path.display()), "1")?;
++    }
++    Ok(())
++}
++
++#[tauri::command]
++pub fn get_primary_course_folder(
++    state: tauri::State<'_, DbState>,
++) -> Result<Option<String>, String> {
++    let conn = state.conn.lock().map_err(|err| err.to_string())?;
++    db::get_setting(&conn, PRIMARY_FOLDER)
++        .map(|path| path.filter(|value| !value.is_empty()))
++        .map_err(|err| err.to_string())
++}
++
++#[tauri::command]
++pub fn set_primary_course_folder(
++    state: tauri::State<'_, DbState>,
++    folder_path: Option<String>,
++) -> Result<(), String> {
++    let folder = if let Some(path) = folder_path {
++        let path =
++            fs::canonicalize(path).map_err(|err| format!("Cannot open primary folder: {err}"))?;
++        fs::read_dir(&path).map_err(|err| format!("Cannot read primary folder: {err}"))?;
++        path.into_os_string()
++            .into_string()
++            .map_err(|_| "The folder path is not valid UTF-8.")?
++    } else {
++        String::new()
++    };
++    let conn = state.conn.lock().map_err(|err| err.to_string())?;
++    db::set_setting(&conn, PRIMARY_FOLDER, &folder).map_err(|err| err.to_string())
++}
++
++#[derive(Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct PrimaryScanReport {
++    imported: usize,
++    failed: Vec<String>,
++}
++
++#[tauri::command]
++pub async fn scan_primary_course_folder(
++    app: tauri::AppHandle,
++    accent_color: String,
++) -> Result<Option<PrimaryScanReport>, String> {
++    tauri::async_runtime::spawn_blocking(move || {
++        let state = app.state::<DbState>();
++        scan(&state, accent_color)
++    })
++    .await
++    .map_err(|err| err.to_string())?
++}
++
++fn scan(state: &DbState, accent_color: String) -> Result<Option<PrimaryScanReport>, String> {
++    let (root, known) = {
++        let conn = state.conn.lock().map_err(|err| err.to_string())?;
++        let Some(path) = db::get_setting(&conn, PRIMARY_FOLDER)
++            .map_err(|err| err.to_string())?
++            .filter(|path| !path.is_empty())
++        else {
++            return Ok(None);
++        };
++        let known = local_course_paths(&conn).map_err(|err| err.to_string())?;
++        (path, known)
++    };
++    let dirs = fs::read_dir(&root).map_err(|err| format!("Cannot read primary folder: {err}"))?;
++    let mut report = PrimaryScanReport {
++        imported: 0,
++        failed: Vec::new(),
++    };
++    let mut candidates = Vec::new();
++    for result in dirs {
++        let entry = match result {
++            Ok(entry) => entry,
++            Err(err) => {
++                report.failed.push(err.to_string());
++                continue;
++            }
++        };
++        let name = entry.file_name();
++        if name.to_string_lossy().starts_with('.') || !entry.file_type().is_ok_and(|ty| ty.is_dir())
++        {
++            continue;
++        }
++        let path = local_identity(&entry.path());
++        if !known.contains_key(&path) && parser::has_course_videos(&path) {
++            candidates.push(path);
++        }
++    }
++    candidates.sort();
++
++    for path in candidates {
++        let name = path.file_name().unwrap_or_default().to_string_lossy();
++        let excluded_key = format!("{EXCLUDED_PREFIX}{}", path.display());
++        {
++            let conn = state.conn.lock().map_err(|err| err.to_string())?;
++            if db::get_setting(&conn, &excluded_key)
++                .map_err(|err| err.to_string())?
++                .is_some()
++            {
++                continue;
++            }
++        }
++        let parsed = match parser::parse_folder(&path) {
++            Ok(parsed)
++                if parsed
++                    .sections
++                    .iter()
++                    .any(|section| !section.lessons.is_empty()) =>
++            {
++                parsed
++            }
++            Ok(_) => continue,
++            Err(err) => {
++                report.failed.push(format!("{name}: {err}"));
++                continue;
++            }
++        };
++        let config = SaveCourseInput {
++            title: parsed.title.clone(),
++            author: String::new(),
++            accent_color: accent_color.clone(),
++            category: "other".into(),
++        };
++        let conn = state.conn.lock().map_err(|err| err.to_string())?;
++        match save_new_course(&conn, &root, &path, &excluded_key, &parsed, &config) {
++            Ok(true) => report.imported += 1,
++            Ok(false) => {}
++            Err(err) => report.failed.push(format!("{name}: {err}")),
++        }
++    }
++    Ok(Some(report))
++}
++
++fn local_course_paths(conn: &Connection) -> rusqlite::Result<HashMap<PathBuf, i64>> {
++    let mut stmt = conn.prepare(
++        "SELECT folder_path, id FROM courses WHERE source_type = 'local' ORDER BY id DESC",
++    )?;
++    let rows = stmt.query_map([], |row| {
++        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
++    })?;
++    rows.map(|row| row.map(|(path, id)| (local_identity(Path::new(&path)), id)))
++        .collect()
++}
++
++pub(crate) fn import_course_manually(
++    conn: &Connection,
++    parsed: &parser::ParsedCourse,
++    config: &SaveCourseInput,
++) -> rusqlite::Result<i64> {
++    let path = Path::new(&parsed.folder_path);
++    let Some(root) = db::get_setting(conn, PRIMARY_FOLDER)?.filter(|path| !path.is_empty()) else {
++        return db::save_parsed_course(conn, parsed, config);
++    };
++    if !path.is_absolute() {
++        return db::save_parsed_course(conn, parsed, config);
++    }
++    let path = local_identity(path);
++    if path.parent() != Some(Path::new(&root)) {
++        return db::save_parsed_course(conn, parsed, config);
++    }
++    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
++    if let Some(id) = local_course_paths(&tx)?.get(&path) {
++        return Ok(*id);
++    }
++    let id = db::insert_parsed_course(&tx, parsed, config)?;
++    tx.commit()?;
++    Ok(id)
++}
++
++fn save_new_course(
++    conn: &Connection,
++    root: &str,
++    path: &Path,
++    excluded_key: &str,
++    parsed: &parser::ParsedCourse,
++    config: &SaveCourseInput,
++) -> rusqlite::Result<bool> {
++    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
++    if db::get_setting(&tx, PRIMARY_FOLDER)?.as_deref() != Some(root)
++        || db::get_setting(&tx, excluded_key)?.is_some()
++        || local_course_paths(&tx)?.contains_key(path)
++    {
++        return Ok(false);
++    }
++    db::insert_parsed_course(&tx, parsed, config)?;
++    tx.commit()?;
++    Ok(true)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::Mutex;
++
++    fn fake_course(path: &Path) {
++        fs::create_dir_all(path.join("01 - Introduction")).unwrap();
++        fs::write(path.join("01 - Introduction/01 - Lesson.mp4"), b"fixture").unwrap();
++    }
++
++    #[test]
++    fn imports_new_folders_without_replacing_existing_progress() {
++        let temp = std::env::temp_dir().join(format!("ckourse-primary-{}", uuid::Uuid::new_v4()));
++        let root = temp.join("Library");
++        let first = root.join("Learn Editing");
++        fake_course(&first);
++        let first = fs::canonicalize(first).unwrap();
++        let root = fs::canonicalize(root).unwrap();
++        let state = DbState {
++            conn: Mutex::new(db::init_db(&temp).unwrap()),
++        };
++        let color = "#61DAFB";
++        assert!(scan(&state, color.into()).unwrap().is_none());
++        {
++            let conn = state.conn.lock().unwrap();
++            db::set_setting(&conn, PRIMARY_FOLDER, root.to_str().unwrap()).unwrap();
++        }
++        let artwork = first.join("CoVeR aRt.JpG");
++        fs::write(&artwork, b"image fixture").unwrap();
++        fs::write(first.join("Unrelated.png"), b"image fixture").unwrap();
++        let empty = root.join("01 Thumbnails");
++        fs::create_dir(&empty).unwrap();
++        fs::write(empty.join("Cover art.png"), b"image fixture").unwrap();
++        fake_course(&root.join(".unfinished"));
++        let initial = scan(&state, color.into()).unwrap().unwrap();
++        assert_eq!(initial.imported, 1);
++        assert!(initial.failed.is_empty());
++        let original_id = {
++            let conn = state.conn.lock().unwrap();
++            let course = db::get_all_courses(&conn).unwrap().pop().unwrap();
++            assert_eq!(course.thumbnail_path.as_deref(), artwork.to_str());
++            assert_eq!(
++                parser::find_folder_cover(&first).as_deref(),
++                artwork.to_str()
++            );
++            let detail = db::get_course_detail(&conn, course.id).unwrap().unwrap();
++            let lesson_id = detail.sections[0].lessons[0].id;
++            assert!(db::toggle_lesson_completed(&conn, lesson_id).unwrap());
++            let parsed = parser::parse_folder(&first).unwrap();
++            let config = SaveCourseInput {
++                title: "Duplicate".into(),
++                author: "".into(),
++                accent_color: color.into(),
++                category: "other".into(),
++            };
++            assert_eq!(
++                import_course_manually(&conn, &parsed, &config).unwrap(),
++                course.id
++            );
++            course.id
++        };
++        fs::remove_file(&artwork).unwrap();
++        assert!(parser::find_folder_cover(&first).is_none());
++        fake_course(&root.join("Another Course"));
++        assert_eq!(scan(&state, color.into()).unwrap().unwrap().imported, 1);
++        assert_eq!(scan(&state, color.into()).unwrap().unwrap().imported, 0);
++        {
++            let conn = state.conn.lock().unwrap();
++            let courses = db::get_all_courses(&conn).unwrap();
++            assert_eq!(courses.len(), 2);
++            let original = courses
++                .iter()
++                .find(|course| course.id == original_id)
++                .unwrap();
++            assert_eq!(original.completed_lessons, 1);
++            exclude_removed_course(&conn, original_id).unwrap();
++            db::delete_course(&conn, original_id).unwrap();
++        }
++        assert_eq!(scan(&state, color.into()).unwrap().unwrap().imported, 0);
++        drop(state);
++        fs::remove_dir_all(temp).unwrap();
++    }
++}
+diff --git a/src-tauri/src/db.rs b/src-tauri/src/db.rs
+index 46c778d..056a983 100644
+--- a/src-tauri/src/db.rs
++++ b/src-tauri/src/db.rs
+@@ -353,6 +353,14 @@ pub fn save_parsed_course(
+     }
+ }
+ 
++pub(crate) fn insert_parsed_course(
++    tx: &rusqlite::Transaction<'_>,
++    parsed: &ParsedCourse,
++    input: &SaveCourseInput,
++) -> SqlResult<i64> {
++    save_parsed_course_inner(tx, parsed, input, &chrono_now())
++}
++
+ fn save_parsed_course_inner(
+     conn: &Connection,
+     parsed: &ParsedCourse,
+@@ -405,35 +413,46 @@ fn save_parsed_course_inner(
+         let section_id = conn.last_insert_rowid();
+ 
+         for lesson in &section.lessons {
+-            conn.execute(
+-                "INSERT INTO lessons (section_id, title, video_path, sort_order, completed, is_last_watched, duration)
+-                 VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
+-                params![section_id, lesson.title, lesson.video_path, lesson.order, (lesson.duration_secs / 60) as i64],
+-            )?;
+-            let lesson_id = conn.last_insert_rowid();
+-
+-            // Subtitles
+-            for sub in &lesson.subtitles {
+-                conn.execute(
+-                    "INSERT INTO subtitles (lesson_id, path, language, is_positional_match) VALUES (?1, ?2, ?3, ?4)",
+-                    params![lesson_id, sub.path, sub.language, sub.is_positional_match as i32],
+-                )?;
+-            }
+-
+-            // Lesson-level resources
+-            for r in &lesson.resources {
+-                let rt = format!("{:?}", r.resource_type).to_lowercase();
+-                conn.execute(
+-                    "INSERT INTO resources (course_id, lesson_id, title, path, resource_type) VALUES (?1, ?2, ?3, ?4, ?5)",
+-                    params![course_id, lesson_id, r.title, r.path, rt],
+-                )?;
+-            }
++            insert_parsed_lesson(conn, course_id, section_id, lesson, lesson.order)?;
+         }
+     }
+ 
+     Ok(course_id)
+ }
+ 
++pub(crate) fn insert_parsed_lesson(
++    conn: &Connection,
++    course_id: i64,
++    section_id: i64,
++    lesson: &crate::parser::ParsedLesson,
++    order: usize,
++) -> SqlResult<()> {
++    conn.execute(
++        "INSERT INTO lessons (section_id, title, video_path, sort_order, completed, is_last_watched, duration)
++         VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
++        params![section_id, lesson.title, lesson.video_path, order, (lesson.duration_secs / 60) as i64],
++    )?;
++    let lesson_id = conn.last_insert_rowid();
++
++    // Subtitles
++    for sub in &lesson.subtitles {
++        conn.execute(
++            "INSERT INTO subtitles (lesson_id, path, language, is_positional_match) VALUES (?1, ?2, ?3, ?4)",
++            params![lesson_id, sub.path, sub.language, sub.is_positional_match as i32],
++        )?;
++    }
++
++    // Lesson-level resources
++    for r in &lesson.resources {
++        let rt = format!("{:?}", r.resource_type).to_lowercase();
++        conn.execute(
++            "INSERT INTO resources (course_id, lesson_id, title, path, resource_type) VALUES (?1, ?2, ?3, ?4, ?5)",
++            params![course_id, lesson_id, r.title, r.path, rt],
++        )?;
++    }
++    Ok(())
++}
++
+ pub fn get_all_courses(conn: &Connection) -> SqlResult<Vec<Course>> {
+     let mut stmt = conn.prepare(
+         "SELECT c.id, c.title, c.author, c.accent_color, c.category, c.folder_path,
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index f580794..8d8a9e5 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -2,6 +2,8 @@ mod commands;
+ mod db;
+ mod drive_protocol;
+ mod google;
++mod local_lessons;
++mod local_pdfs;
+ mod parser;
+ mod playback;
+ mod remote;
+@@ -60,6 +62,9 @@ pub fn run() {
+             playback::cancel_local_video_preparation,
+             commands::parse_course_folder,
+             commands::import_course,
++            commands::get_primary_course_folder,
++            commands::set_primary_course_folder,
++            commands::scan_primary_course_folder,
+             commands::get_courses,
+             commands::get_course,
+             commands::get_course_detail,
+diff --git a/src-tauri/src/local_lessons.rs b/src-tauri/src/local_lessons.rs
+new file mode 100644
+index 0000000..8fa3888
+--- /dev/null
++++ b/src-tauri/src/local_lessons.rs
+@@ -0,0 +1,168 @@
++use std::collections::{HashMap, HashSet};
++use std::path::Path;
++
++use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
++
++use crate::db;
++use crate::parser::ParsedCourse;
++
++pub(crate) fn add_missing(
++    conn: &Connection,
++    course_id: i64,
++    parsed: &ParsedCourse,
++) -> rusqlite::Result<()> {
++    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
++    let root: Option<String> = tx
++        .query_row(
++            "SELECT folder_path FROM courses WHERE id = ?1 AND source_type = 'local'",
++            [course_id],
++            |row| row.get(0),
++        )
++        .optional()?;
++    if root.as_deref() != Some(parsed.folder_path.as_str()) {
++        return Ok(());
++    }
++    let Some(existing) = db::get_course_detail(&tx, course_id)? else {
++        return Ok(());
++    };
++    let paths: HashMap<&str, i64> = existing
++        .sections
++        .iter()
++        .flat_map(|section| {
++            section
++                .lessons
++                .iter()
++                .map(move |lesson| (lesson.video_path.as_str(), section.id))
++        })
++        .collect();
++    let mut known_videos: HashSet<&str> = paths.keys().copied().collect();
++    let mut known_resources: HashSet<String> = existing
++        .resources
++        .into_iter()
++        .map(|resource| resource.path)
++        .collect();
++
++    let mut section_order: usize = tx.query_row(
++        "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM sections WHERE course_id = ?1",
++        [course_id],
++        |row| row.get(0),
++    )?;
++    for section in &parsed.sections {
++        let additions: Vec<_> = section
++            .lessons
++            .iter()
++            .filter(|lesson| {
++                let path = Path::new(&lesson.video_path);
++                path.starts_with(&parsed.folder_path)
++                    && !known_videos.contains(lesson.video_path.as_str())
++                    && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
++            })
++            .collect();
++        if additions.is_empty() {
++            continue;
++        }
++        let matching: HashSet<i64> = section
++            .lessons
++            .iter()
++            .filter_map(|lesson| paths.get(lesson.video_path.as_str()).copied())
++            .collect();
++        let section_id = if matching.len() == 1 {
++            matching.into_iter().next().unwrap()
++        } else if let [id] = existing
++            .sections
++            .iter()
++            .filter(|previous| previous.title == section.title)
++            .map(|previous| previous.id)
++            .collect::<Vec<_>>()
++            .as_slice()
++        {
++            *id
++        } else {
++            tx.execute(
++                "INSERT INTO sections (course_id, title, sort_order) VALUES (?1, ?2, ?3)",
++                params![course_id, section.title, section_order],
++            )?;
++            section_order += 1;
++            tx.last_insert_rowid()
++        };
++        let mut lesson_order: usize = tx.query_row(
++            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM lessons WHERE section_id = ?1",
++            [section_id],
++            |row| row.get(0),
++        )?;
++        for lesson in additions {
++            if !known_videos.insert(lesson.video_path.as_str()) {
++                continue;
++            }
++            let mut lesson = lesson.clone();
++            lesson
++                .resources
++                .retain(|resource| known_resources.insert(resource.path.clone()));
++            db::insert_parsed_lesson(&tx, course_id, section_id, &lesson, lesson_order)?;
++            lesson_order += 1;
++        }
++    }
++
++    tx.commit()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::parser;
++
++    #[test]
++    fn adds_five_modules_to_an_existing_welcome_lesson_without_importing_stock() {
++        let temp = std::env::temp_dir().join(format!("ckourse-modules-{}", uuid::Uuid::new_v4()));
++        let root = temp.join("Cinematic Academy");
++        std::fs::create_dir_all(&root).unwrap();
++        std::fs::write(root.join("Welcome.ts"), b"fixture").unwrap();
++        let conn = db::init_db(&temp.join("db")).unwrap();
++        let parsed = parser::parse_folder(&root).unwrap();
++        let config = db::SaveCourseInput {
++            title: "Cinematic Academy".into(),
++            author: String::new(),
++            accent_color: "#61DAFB".into(),
++            category: "other".into(),
++        };
++        let id = db::save_parsed_course(&conn, &parsed, &config).unwrap();
++        let before = db::get_course_detail(&conn, id).unwrap().unwrap();
++        let welcome = &before.sections[0].lessons[0];
++        db::toggle_lesson_completed(&conn, welcome.id).unwrap();
++        db::save_lesson_position(&conn, welcome.id, 37.25).unwrap();
++        for (module, count) in [3, 3, 4, 6, 5].into_iter().enumerate() {
++            let dir = root.join(format!("Module {} - Editing", module + 1));
++            std::fs::create_dir(&dir).unwrap();
++            for lesson in 1..=count {
++                std::fs::write(dir.join(format!("{lesson:02} Lesson.ts")), b"fixture").unwrap();
++            }
++        }
++        let assets = root.join("Assets");
++        std::fs::create_dir(&assets).unwrap();
++        std::fs::write(assets.join("Film Grain.mov"), b"fixture").unwrap();
++        let known = HashSet::from([welcome.video_path.clone()]);
++        let refresh = parser::parse_folder_for_refresh(&root, &known).unwrap();
++        for _ in 0..2 {
++            add_missing(&conn, id, &refresh).unwrap();
++            let detail = db::get_course_detail(&conn, id).unwrap().unwrap();
++            assert_eq!(
++                detail
++                    .sections
++                    .iter()
++                    .map(|section| section.lessons.len())
++                    .collect::<Vec<_>>(),
++                [1, 3, 3, 4, 6, 5]
++            );
++            let restored = &detail.sections[0].lessons[0];
++            assert_eq!(restored.id, welcome.id);
++            assert!(restored.completed);
++            assert_eq!(restored.last_position, 37.25);
++            assert!(!detail
++                .sections
++                .iter()
++                .any(|section| section.title == "Assets"));
++        }
++        drop(conn);
++        std::fs::remove_dir_all(temp).unwrap();
++    }
++}
+diff --git a/src-tauri/src/local_pdfs.rs b/src-tauri/src/local_pdfs.rs
+new file mode 100644
+index 0000000..817541c
+--- /dev/null
++++ b/src-tauri/src/local_pdfs.rs
+@@ -0,0 +1,193 @@
++use std::collections::{HashMap, HashSet};
++use std::fs;
++use std::path::{Path, PathBuf};
++
++use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
++
++use crate::db::{self, CourseDetail};
++use crate::parser::clean_display_name;
++
++pub(crate) fn discover(root: &Path) -> Vec<PathBuf> {
++    if !root.is_absolute() {
++        return Vec::new();
++    }
++    let mut pending = vec![root.to_path_buf()];
++    let mut pdfs = Vec::new();
++    while let Some(dir) = pending.pop() {
++        let Ok(entries) = fs::read_dir(dir) else {
++            continue;
++        };
++        for entry in entries.flatten() {
++            if entry.file_name().to_string_lossy().starts_with('.') {
++                continue;
++            }
++            let Ok(kind) = entry.file_type() else {
++                continue;
++            };
++            let path = entry.path();
++            if kind.is_dir() {
++                pending.push(path);
++            } else if kind.is_file()
++                && path
++                    .extension()
++                    .and_then(|ext| ext.to_str())
++                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
++            {
++                pdfs.push(path);
++            }
++        }
++    }
++    pdfs.sort();
++    pdfs
++}
++
++pub(crate) fn add_missing(
++    conn: &Connection,
++    course_id: i64,
++    root: &Path,
++    pdfs: Vec<PathBuf>,
++) -> rusqlite::Result<Option<CourseDetail>> {
++    if pdfs.is_empty() {
++        return db::get_course_detail(conn, course_id);
++    }
++    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
++    let stored_root: Option<String> = tx
++        .query_row(
++            "SELECT folder_path FROM courses WHERE id = ?1 AND source_type = 'local'",
++            [course_id],
++            |row| row.get(0),
++        )
++        .optional()?;
++    let Some(mut detail) = db::get_course_detail(&tx, course_id)? else {
++        return Ok(None);
++    };
++    if stored_root.as_deref().map(Path::new) != Some(root) {
++        return Ok(Some(detail));
++    }
++
++    // Keep the course parser's existing metadata and assignments intact.
++    let mut known: HashSet<PathBuf> = detail
++        .resources
++        .iter()
++        .map(|resource| {
++            let path = Path::new(&resource.path);
++            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
++        })
++        .collect();
++    let mut by_folder: HashMap<&Path, Vec<i64>> = HashMap::new();
++    for lesson in detail.sections.iter().flat_map(|section| &section.lessons) {
++        if let Some(parent) = Path::new(&lesson.video_path).parent() {
++            by_folder.entry(parent).or_default().push(lesson.id);
++        }
++    }
++
++    let mut added = Vec::new();
++    let mut insert = tx.prepare(
++        "INSERT INTO resources (course_id, lesson_id, title, path, resource_type)
++         VALUES (?1, ?2, ?3, ?4, 'pdf')",
++    )?;
++    for path in pdfs {
++        let Some(path_text) = path.to_str() else {
++            continue;
++        };
++        let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
++            continue;
++        };
++        let identity = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
++        if !known.insert(identity) {
++            continue;
++        }
++        // A chapter with multiple lessons has no unambiguous owner.
++        let lesson_id = path
++            .parent()
++            .into_iter()
++            .flat_map(Path::ancestors)
++            .take_while(|folder| folder.starts_with(root) && *folder != root)
++            .find_map(|folder| by_folder.get(folder))
++            .and_then(|lessons| match lessons.as_slice() {
++                [id] => Some(*id),
++                _ => None,
++            });
++        let title = clean_display_name(filename);
++        let id = insert.insert(params![course_id, lesson_id, title, path_text])?;
++        added.push(db::Resource {
++            id,
++            lesson_id,
++            title,
++            resource_type: "pdf".into(),
++            path: path_text.into(),
++        });
++    }
++    drop(insert);
++    detail.resources.extend(added);
++    detail
++        .resources
++        .sort_by_key(|resource| (resource.lesson_id, resource.id));
++    tx.commit()?;
++    Ok(Some(detail))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::parser;
++
++    #[test]
++    fn backfills_nested_pdfs_without_reimporting_or_resetting_the_lesson() {
++        let temp = std::env::temp_dir().join(format!("ckourse-pdfs-{}", uuid::Uuid::new_v4()));
++        let root = temp.join("Course");
++        let lesson_dir = root.join("Module 1/Lesson 1");
++        let deep_dir = lesson_dir.join("Files/PDFs");
++        fs::create_dir_all(&deep_dir).unwrap();
++        fs::write(lesson_dir.join("01 Lesson.mp4"), b"test video").unwrap();
++        let conn = db::init_db(&temp.join("db")).unwrap();
++        let parsed = parser::parse_folder(&root).unwrap();
++        let config = db::SaveCourseInput {
++            title: "Course".into(),
++            author: String::new(),
++            accent_color: "#61DAFB".into(),
++            category: "other".into(),
++        };
++        let id = db::save_parsed_course(&conn, &parsed, &config).unwrap();
++        let before = db::get_course_detail(&conn, id).unwrap().unwrap();
++        let lesson_id = before.sections[0].lessons[0].id;
++        db::toggle_lesson_completed(&conn, lesson_id).unwrap();
++        db::save_lesson_position(&conn, lesson_id, 37.25).unwrap();
++        assert!(before.resources.is_empty());
++
++        let worksheet = deep_dir.join("Worksheet.PDF");
++        let shared = root.join("Course Guide.pdf");
++        fs::write(&worksheet, b"%PDF-test").unwrap();
++        fs::write(&shared, b"%PDF-test").unwrap();
++        fs::write(deep_dir.join("Notes.txt"), b"ignored").unwrap();
++        #[cfg(unix)]
++        std::os::unix::fs::symlink(&temp, deep_dir.join("outside")).unwrap();
++
++        for _ in 0..2 {
++            let detail = add_missing(&conn, id, &root, discover(&root))
++                .unwrap()
++                .unwrap();
++            assert_eq!(detail.resources.len(), 2);
++            let worksheet_resource = detail
++                .resources
++                .iter()
++                .find(|r| Path::new(&r.path) == worksheet)
++                .unwrap();
++            assert_eq!(worksheet_resource.lesson_id, Some(lesson_id));
++            assert_eq!(
++                db::get_resource_path(&conn, worksheet_resource.id).unwrap(),
++                Some(worksheet.to_string_lossy().into_owned())
++            );
++            assert!(detail
++                .resources
++                .iter()
++                .any(|r| Path::new(&r.path) == shared && r.lesson_id.is_none()));
++            let lesson = &detail.sections[0].lessons[0];
++            assert_eq!(lesson.id, lesson_id);
++            assert!(lesson.completed);
++            assert_eq!(lesson.last_position, 37.25);
++        }
++        drop(conn);
++        fs::remove_dir_all(temp).unwrap();
++    }
++}
+diff --git a/src-tauri/src/parser.rs b/src-tauri/src/parser.rs
+index 9387b47..cab0745 100644
+--- a/src-tauri/src/parser.rs
++++ b/src-tauri/src/parser.rs
+@@ -1,5 +1,5 @@
+ use serde::{Deserialize, Serialize};
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::fs;
+ use std::path::{Path, PathBuf};
+ 
+@@ -161,6 +161,20 @@ impl Ord for SortKey {
+ // --- Main parse function ---
+ 
+ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
++    parse_local_folder(folder_path, None)
++}
++
++pub(crate) fn parse_folder_for_refresh(
++    folder_path: &Path,
++    known_videos: &HashSet<String>,
++) -> Result<ParsedCourse, String> {
++    parse_local_folder(folder_path, Some(known_videos))
++}
++
++fn parse_local_folder(
++    folder_path: &Path,
++    known_videos: Option<&HashSet<String>>,
++) -> Result<ParsedCourse, String> {
+     if !folder_path.is_dir() {
+         return Err("Path is not a directory".to_string());
+     }
+@@ -180,7 +194,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+     let description = detect_description(&root_files);
+ 
+     // Detect thumbnail
+-    let thumbnail_path = detect_thumbnail(&root_files);
++    let thumbnail_path = find_folder_cover(folder_path).or_else(|| detect_thumbnail(&root_files));
+ 
+     // Classify root files
+     let root_videos: Vec<&FileEntry> = root_files.iter().filter(|f| is_video(&f.extension) && !is_sample_video(&f.name)).collect();
+@@ -210,7 +224,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+ 
+     // Determine pattern — exclude subtitle-only folders from structure detection
+     let has_root_videos = !root_videos.is_empty();
+-    let content_folders: Vec<&FolderEntry> = root_folders.iter().filter(|f| !is_subtitle_folder(&f.name)).collect();
++    let content_folders: Vec<&FolderEntry> = root_folders.iter().filter(|f| !is_subtitle_folder(&f.name) && !is_refresh_asset_folder(f, known_videos.is_some())).collect();
+     let has_subfolders = !content_folders.is_empty();
+     let subfolders_have_videos = content_folders.iter().any(|f| folder_has_videos(&f.path));
+ 
+@@ -220,7 +234,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+ 
+     if has_root_videos && !has_subfolders {
+         // Pattern 1: Flat
+-        let (lessons, positional) = build_lessons_from_files(&root_videos, &all_root_subtitles, &root_other, folder_path);
++        let (lessons, positional) = build_lessons_from_files(&root_videos, &all_root_subtitles, &root_other, known_videos);
+         used_positional_subtitle = positional;
+         sections = vec![ParsedSection {
+             title: title.clone(),
+@@ -249,7 +263,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+                 .filter(|f| !is_video(&f.extension) && !is_subtitle(&f.extension) && !is_hidden(&f.name) && !is_metadata_file(&f.extension))
+                 .collect();
+ 
+-            let content_sub_folders: Vec<&FolderEntry> = sub_folders.iter().filter(|f| !is_subtitle_folder(&f.name)).collect();
++            let content_sub_folders: Vec<&FolderEntry> = sub_folders.iter().filter(|f| !is_subtitle_folder(&f.name) && !is_refresh_asset_folder(f, known_videos.is_some())).collect();
+ 
+             if sub_videos.is_empty() && !content_sub_folders.is_empty() {
+                 // Pattern 3: Two levels — subsections contain videos
+@@ -275,7 +289,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+                         continue;
+                     }
+ 
+-                    let (lessons, positional) = build_lessons_from_files(&ss_videos, &ss_subtitles, &ss_other, &sub_folder.path);
++                    let (lessons, positional) = build_lessons_from_files(&ss_videos, &ss_subtitles, &ss_other, known_videos);
+                     if positional {
+                         used_positional_subtitle = true;
+                     }
+@@ -289,7 +303,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+                 }
+             } else if !sub_videos.is_empty() {
+                 // Pattern 2: Direct section with videos
+-                let (lessons, positional) = build_lessons_from_files(&sub_videos, &sub_subtitles, &sub_other, &folder.path);
++                let (lessons, positional) = build_lessons_from_files(&sub_videos, &sub_subtitles, &sub_other, known_videos);
+                 if positional {
+                     used_positional_subtitle = true;
+                 }
+@@ -323,7 +337,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+         sections = Vec::new();
+ 
+         // Root videos become a virtual section
+-        let (root_lessons, positional) = build_lessons_from_files(&root_videos, &all_root_subtitles, &root_other, folder_path);
++        let (root_lessons, positional) = build_lessons_from_files(&root_videos, &all_root_subtitles, &root_other, known_videos);
+         if positional {
+             used_positional_subtitle = true;
+         }
+@@ -357,7 +371,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+                 continue;
+             }
+ 
+-            let (lessons, positional) = build_lessons_from_files(&sub_videos, &sub_subtitles, &sub_other, &folder.path);
++            let (lessons, positional) = build_lessons_from_files(&sub_videos, &sub_subtitles, &sub_other, known_videos);
+             if positional {
+                 used_positional_subtitle = true;
+             }
+@@ -506,7 +520,7 @@ fn build_lessons_from_files(
+     videos: &[&FileEntry],
+     subtitles: &[&FileEntry],
+     other_files: &[&FileEntry],
+-    _folder_path: &Path,
++    known_videos: Option<&HashSet<String>>,
+ ) -> (Vec<ParsedLesson>, bool) {
+     let mut sorted_videos: Vec<&&FileEntry> = videos.iter().collect();
+ 
+@@ -575,6 +589,9 @@ fn build_lessons_from_files(
+             .map(|path| {
+                 let bin = &ffprobe_bin;
+                 scope.spawn(move || {
++                    if known_videos.is_some_and(|known| known.contains(path.to_string_lossy().as_ref())) {
++                        return (0, Vec::new());
++                    }
+                     let duration = probe_video_duration(path);
+                     let embedded = probe_embedded_subtitles(path, bin);
+                     (duration, embedded)
+@@ -681,7 +698,7 @@ fn is_hidden(name: &str) -> bool {
+ fn is_thumbnail_file(name: &str) -> bool {
+     let lower = name.to_lowercase();
+     let stem = lower.rsplit_once('.').map(|(n, _)| n).unwrap_or(&lower);
+-    THUMBNAIL_NAMES.contains(&stem)
++    (stem == "cover art" && is_named_cover(Path::new(name))) || THUMBNAIL_NAMES.contains(&stem)
+ }
+ 
+ fn is_description_file(name: &str) -> bool {
+@@ -696,6 +713,13 @@ fn is_code_folder(name: &str) -> bool {
+     CODE_FOLDER_NAMES.contains(&name.to_lowercase().as_str())
+ }
+ 
++fn is_refresh_asset_folder(folder: &FolderEntry, refreshing: bool) -> bool {
++    refreshing && (matches!(
++        folder.name.to_ascii_lowercase().as_str(),
++        "assets" | "course assets" | "footage" | "stock footage" | "resources" | "course resources" | "project files"
++    ) || fs::symlink_metadata(&folder.path).is_ok_and(|meta| meta.is_symlink()))
++}
++
+ fn is_subtitle_folder(name: &str) -> bool {
+     SUBTITLE_FOLDER_NAMES.contains(&name.to_lowercase().as_str())
+ }
+@@ -1065,7 +1089,7 @@ pub fn normalize_language(code: &str) -> String {
+ 
+ // --- Display name cleaning ---
+ 
+-fn clean_display_name(name: &str) -> String {
++pub(crate) fn clean_display_name(name: &str) -> String {
+     let mut result = name.to_string();
+ 
+     // Strip file extension (from any known type)
+@@ -1584,6 +1608,32 @@ fn find_mvhd_duration(
+     None
+ }
+ 
++fn is_named_cover(path: &Path) -> bool {
++    path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| stem.eq_ignore_ascii_case("Cover art"))
++        && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
++            ["jpg", "jpeg", "png", "webp"].iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))
++        })
++}
++
++pub(crate) fn find_folder_cover(folder: &Path) -> Option<String> {
++    if !folder.is_absolute() {
++        return None;
++    }
++    fs::read_dir(folder).ok()?.flatten().filter_map(|entry| {
++        let path = entry.path();
++        if !entry.file_type().ok()?.is_file() || !is_named_cover(&path) {
++            return None;
++        }
++        path.into_os_string().into_string().ok()
++    }).min()
++}
++
++pub(crate) fn has_course_videos(folder: &Path) -> bool {
++    let Ok((files, dirs)) = read_directory(folder) else { return false; };
++    files.iter().any(|file| is_video(&file.extension) && !is_sample_video(&file.name))
++        || dirs.iter().any(|dir| !is_subtitle_folder(&dir.name) && folder_has_videos(&dir.path))
++}
++
+ fn detect_thumbnail(files: &[FileEntry]) -> Option<String> {
+     for file in files {
+         if is_thumbnail_file(&file.name) && IMAGE_EXTENSIONS.contains(&file.extension.as_str()) {
+diff --git a/src/App.tsx b/src/App.tsx
+index 660c39e..c491c4d 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -17,6 +17,7 @@ import {
+   useStartupUpdateCheck,
+ } from "@/hooks/useUpdater";
+ import { UpdateBanner } from "@/components/UpdateBanner";
++import { scanPrimaryFolder } from "@/lib/primaryFolder";
+ 
+ function routeKey(pathname: string, search: string): string {
+   if (pathname.startsWith("/course/")) {
+@@ -104,6 +105,13 @@ function App() {
+   const updaterCtx = useUpdaterProvider();
+   useStartupUpdateCheck(updaterCtx);
+ 
++  useEffect(() => {
++    const scan = () => { void scanPrimaryFolder(); };
++    scan();
++    const timer = window.setInterval(scan, 60_000);
++    return () => window.clearInterval(timer);
++  }, []);
++
+   return (
+     <SettingsContext.Provider value={settingsCtx}>
+       <UpdaterContext.Provider value={updaterCtx}>
+diff --git a/src/components/course-detail/CourseEditPanel.tsx b/src/components/course-detail/CourseEditPanel.tsx
+index a93cf76..30f797e 100644
+--- a/src/components/course-detail/CourseEditPanel.tsx
++++ b/src/components/course-detail/CourseEditPanel.tsx
+@@ -16,6 +16,9 @@ import type { CourseCategory, Course } from "@/types";
+ import { getCustomCategories, addCustomCategory, deleteCustomCategory } from "@/lib/store";
+ import { CourseColorPicker } from "@/components/ui/course-color-picker";
+ import { CourseCover } from "@/components/dashboard/CourseCover";
++import { CourseArtworkEditor } from "@/components/dashboard/CourseArtworkControls";
++import { useCourseArtwork } from "@/hooks/useCourseArtwork";
++import { artworkKey } from "@/lib/courseArtwork";
+ 
+ const builtinCategories: { value: CourseCategory; label: string }[] = [
+   { value: "frontend", label: "Frontend" },
+@@ -43,6 +46,8 @@ export function CourseEditPanel({
+   onBack,
+   className,
+ }: CourseEditPanelProps) {
++  const storageKey = artworkKey(course);
++  const artworkUrl = useCourseArtwork(storageKey);
+   const [title, setTitle] = useState(course.title);
+   const [author, setAuthor] = useState(course.author);
+   const [category, setCategory] = useState<string>(course.category);
+@@ -157,8 +162,11 @@ export function CourseEditPanel({
+             title={title.trim() || "Untitled course"}
+             author={author.trim()}
+             accentColor={accentColor}
++            artworkUrl={artworkUrl}
++            folderArtworkPath={course.thumbnailPath}
+             className="aspect-[16/10] w-full max-w-72 rounded-2xl shadow-card"
+           />
++          <CourseArtworkEditor key={storageKey} storageKey={storageKey} hasArtwork={Boolean(artworkUrl)} />
+ 
+           <FieldGroup label="Title">
+             <Input
+diff --git a/src/components/course-detail/PdfViewer.tsx b/src/components/course-detail/PdfViewer.tsx
+index 5d3c7d5..fb236fa 100644
+--- a/src/components/course-detail/PdfViewer.tsx
++++ b/src/components/course-detail/PdfViewer.tsx
+@@ -1,4 +1,4 @@
+-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
++import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+ import {
+   ArrowSquareOutIcon as ArrowSquareOut,
+   ArrowsOutLineHorizontalIcon as ArrowsOutLineHorizontal,
+@@ -6,10 +6,10 @@ import {
+   MagnifyingGlassMinusIcon as MagnifyingGlassMinus,
+   MagnifyingGlassPlusIcon as MagnifyingGlassPlus,
+   WarningCircleIcon as WarningCircle,
+-  XIcon as X,
++  PlayIcon as Play,
+ } from "@phosphor-icons/react";
+-import { LoadingAnimation } from "@/components/LoadingAnimation";
+ import { cn } from "@/lib/utils";
++import { LoadingAnimation } from "@/components/LoadingAnimation";
+ import { Button } from "@/components/ui/button";
+ import { reportError } from "@/lib/posthog";
+ import { openPdfDocument, type PDFDocumentProxy } from "@/lib/pdf";
+@@ -36,10 +36,9 @@ interface PdfViewerProps {
+   onClose: () => void;
+   /** Opens the file in the system viewer. Omitted for remote resources. */
+   onOpenExternally?: () => void;
+-  className?: string;
+ }
+ 
+-export function PdfViewer({ resource, onClose, onOpenExternally, className }: PdfViewerProps) {
++export function PdfViewer({ resource, onClose, onOpenExternally }: PdfViewerProps) {
+   const [doc, setDoc] = useState<PDFDocumentProxy | null>(null);
+   const [baseSize, setBaseSize] = useState<PageSize | null>(null);
+   const [error, setError] = useState<string | null>(null);
+@@ -48,6 +47,7 @@ export function PdfViewer({ resource, onClose, onOpenExternally, className }: Pd
+   const [currentPage, setCurrentPage] = useState(1);
+   const [pageInput, setPageInput] = useState("1");
+ 
++  const panelRef = useRef<HTMLElement>(null);
+   const scrollRef = useRef<HTMLDivElement>(null);
+   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+   const currentPageRef = useRef(1);
+@@ -103,10 +103,10 @@ export function PdfViewer({ resource, onClose, onOpenExternally, className }: Pd
+     return () => ro.disconnect();
+   }, []);
+ 
+-  // Focus the page area so arrow keys / space scroll the document right away.
+   useEffect(() => {
+-    if (doc) scrollRef.current?.focus({ preventScroll: true });
+-  }, [doc]);
++    panelRef.current?.scrollIntoView?.({ block: "nearest" });
++    scrollRef.current?.focus({ preventScroll: true });
++  }, [resource.id]);
+ 
+   const fitScale =
+     baseSize && containerWidth > 0
+@@ -130,7 +130,11 @@ export function PdfViewer({ resource, onClose, onOpenExternally, className }: Pd
+     (page: number) => {
+       if (!doc) return;
+       const target = Math.min(Math.max(1, Math.round(page)), doc.numPages);
+-      pageRefs.current.get(target)?.scrollIntoView({ block: "start" });
++      const pageElement = pageRefs.current.get(target);
++      const reader = scrollRef.current;
++      if (pageElement && reader) {
++        reader.scrollTop += pageElement.getBoundingClientRect().top - reader.getBoundingClientRect().top;
++      }
+       currentPageRef.current = target;
+       setCurrentPage(target);
+       setPageInput(String(target));
+@@ -158,31 +162,24 @@ export function PdfViewer({ resource, onClose, onOpenExternally, className }: Pd
+     }
+   }, [doc]);
+ 
+-  // Keyboard: Esc closes, Cmd/Ctrl +/-/0 zoom. Listens in the capture phase and
+-  // stops propagation so the video player's shortcuts (space, arrows, f...) don't
+-  // fire underneath the viewer; default actions like scrolling still happen.
+-  useEffect(() => {
+-    const onKey = (e: KeyboardEvent) => {
+-      e.stopPropagation();
+-      if (e.key === "Escape") {
+-        onClose();
+-        return;
+-      }
+-      if (!(e.metaKey || e.ctrlKey)) return;
+-      if (e.key === "=" || e.key === "+") {
+-        e.preventDefault();
+-        zoomBy(ZOOM_STEP);
+-      } else if (e.key === "-") {
+-        e.preventDefault();
+-        zoomBy(1 / ZOOM_STEP);
+-      } else if (e.key === "0") {
+-        e.preventDefault();
+-        setZoom({ kind: "fit" });
+-      }
+-    };
+-    window.addEventListener("keydown", onKey, true);
+-    return () => window.removeEventListener("keydown", onKey, true);
+-  }, [onClose, zoomBy]);
++  const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
++    if (event.key === "Escape") {
++      event.stopPropagation();
++      onClose();
++      return;
++    }
++    if (!(event.metaKey || event.ctrlKey)) return;
++    if (event.key === "=" || event.key === "+") {
++      event.preventDefault();
++      zoomBy(ZOOM_STEP);
++    } else if (event.key === "-") {
++      event.preventDefault();
++      zoomBy(1 / ZOOM_STEP);
++    } else if (event.key === "0") {
++      event.preventDefault();
++      setZoom({ kind: "fit" });
++    }
++  };
+ 
+   const registerPage = useCallback((pageNumber: number, el: HTMLDivElement | null) => {
+     if (el) pageRefs.current.set(pageNumber, el);
+@@ -192,17 +189,18 @@ export function PdfViewer({ resource, onClose, onOpenExternally, className }: Pd
+   const numPages = doc?.numPages ?? 0;
+ 
+   return (
+-    <div
+-      className={cn("fixed inset-0 z-50 flex flex-col bg-background/95 backdrop-blur-sm", className)}
+-      role="dialog"
+-      aria-modal="true"
+-      aria-label={resource.title}
++    <section
++      ref={panelRef}
++      className="flex h-full flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-card"
++      aria-label={`PDF: ${resource.title}`}
++      onKeyDown={handleKeyDown}
+     >
+-      {/* Drag strip — keeps the window draggable and clears the traffic lights zone */}
+-      <div data-tauri-drag-region className="h-7 w-full shrink-0" />
+-
+-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border px-6 pb-2.5">
+-        <div className="flex min-w-0 items-center gap-2">
++      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-3 py-2">
++        <Button size="sm" variant="outline" onClick={onClose}>
++          <Play className="size-4" />
++          Video
++        </Button>
++        <div className="flex min-w-0 flex-1 items-center gap-2">
+           <FilePdf className="size-4 shrink-0 text-muted-foreground" />
+           <h3 className="truncate font-heading text-sm font-semibold text-foreground">
+             {resource.title}
+@@ -256,9 +254,6 @@ export function PdfViewer({ resource, onClose, onOpenExternally, className }: Pd
+               <ArrowSquareOut className="size-4" />
+             </ToolbarButton>
+           )}
+-          <ToolbarButton label="Close" onClick={onClose}>
+-            <X className="size-4" />
+-          </ToolbarButton>
+         </div>
+       </div>
+ 
+@@ -300,7 +295,7 @@ export function PdfViewer({ resource, onClose, onOpenExternally, className }: Pd
+           </div>
+         )}
+       </div>
+-    </div>
++    </section>
+   );
+ }
+ 
+diff --git a/src/components/course-detail/VideoPlayer.tsx b/src/components/course-detail/VideoPlayer.tsx
+index 53a830e..d185327 100644
+--- a/src/components/course-detail/VideoPlayer.tsx
++++ b/src/components/course-detail/VideoPlayer.tsx
+@@ -4,6 +4,7 @@ import {
+   useCallback,
+   useEffect,
+   useImperativeHandle,
++  useLayoutEffect,
+   forwardRef,
+   type MouseEvent as ReactMouseEvent,
+ } from "react";
+@@ -42,6 +43,7 @@ interface VideoPlayerProps {
+   hasNext: boolean;
+   accentColor?: string;
+   autoPlay?: boolean;
++  suspended?: boolean;
+   autoSkipEnabled?: boolean;
+   autoSkipSeconds?: number;
+   initialTime?: number | null;
+@@ -215,7 +217,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
+   hasNext,
+   accentColor,
+   autoPlay,
+-  autoSkipEnabled = true,
++  suspended = false,
++  autoSkipEnabled: autoSkipSetting = true,
+   autoSkipSeconds = AUTO_SKIP_SECONDS,
+   initialTime,
+   defaultSpeed = 1,
+@@ -228,6 +231,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
+   onNext,
+ }, ref) {
+   const navigate = useNavigate();
++  const autoSkipEnabled = autoSkipSetting && !suspended;
++  const suspendedRef = useRef(suspended);
+   const containerRef = useRef<HTMLDivElement>(null);
+   const videoRef = useRef<HTMLVideoElement>(null);
+   const hideTimeoutRef = useRef<ReturnType<typeof setTimeout>>(null);
+@@ -288,6 +293,20 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
+   // True while the starvation watchdog has the element paused waiting for data.
+   // The UI keeps reading "playing" (spinner up, pause icon) the whole time.
+   const starvedRef = useRef(false);
++  useLayoutEffect(() => {
++    suspendedRef.current = suspended;
++    if (!suspended) return;
++    const wasBufferingToResume = starvedRef.current;
++    starvedRef.current = false;
++    if (videoRef.current && !videoRef.current.paused) videoRef.current.pause();
++    if (wasBufferingToResume) {
++      setIsPlaying(false);
++      setIsBuffering(false);
++      onPlayStateChange?.(false);
++    }
++    if (hasEnded) setAutoSkipCancelled(true);
++  }, [suspended, hasEnded, onPlayStateChange]);
++
+   // Mirrors isSeeking for handlers that shouldn't re-render to see it.
+   const isSeekingRef = useRef(false);
+ 
+@@ -438,7 +457,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
+       }
+       video.playbackRate = playbackSpeedRef.current;
+       video.volume = defaultVolume / 100;
+-      if (autoPlay) {
++      if (autoPlay && !suspendedRef.current) {
+         safePlay(video, {
+           trigger: "autoplay",
+           lessonId: lesson.id,
+@@ -517,7 +536,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
+ 
+   useEffect(() => {
+     function handleKeyDown(e: KeyboardEvent) {
+-      if (!videoRef.current) return;
++      if (suspendedRef.current || !videoRef.current) return;
+       // Don't capture when typing in inputs
+       const tag = (e.target as HTMLElement).tagName;
+       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+@@ -807,6 +826,10 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
+   }, [onDurationChange]);
+ 
+   const handlePlay = useCallback(() => {
++    if (suspendedRef.current) {
++      videoRef.current?.pause();
++      return;
++    }
+     setIsPlaying(true);
+     setHasEnded(false);
+     onPlayStateChange?.(true);
+@@ -850,7 +873,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
+     if (!isRemoteSource) return;
+     const id = setInterval(() => {
+       const v = videoRef.current;
+-      if (!v || hasEnded || loadError) return;
++      if (!v || suspendedRef.current || hasEnded || loadError) return;
+       if (starvedRef.current) {
+         const ahead = bufferedAheadSeconds(v);
+         const bufferedToEnd =
+@@ -897,7 +920,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
+     v.load();
+     const onReady = () => {
+       if (resumeAt > 0 && resumeAt < v.duration) v.currentTime = resumeAt;
+-      safePlay(v, { trigger: "replay", lessonId: lesson?.id, videoPath: lesson?.videoPath });
++      if (!suspendedRef.current) {
++        safePlay(v, { trigger: "replay", lessonId: lesson?.id, videoPath: lesson?.videoPath });
++      }
+       v.removeEventListener("loadedmetadata", onReady);
+     };
+     v.addEventListener("loadedmetadata", onReady);
+diff --git a/src/components/dashboard/CourseArtworkControls.tsx b/src/components/dashboard/CourseArtworkControls.tsx
+new file mode 100644
+index 0000000..58e2989
+--- /dev/null
++++ b/src/components/dashboard/CourseArtworkControls.tsx
+@@ -0,0 +1,107 @@
++import { useRef, useState } from "react";
++import { Button } from "@/components/ui/button";
++import { artworkFileTypes, artworkKey, matchArtworkFiles, readArtworkFile, updateArtwork } from "@/lib/courseArtwork";
++import type { ArtworkCourse } from "@/lib/courseArtwork";
++
++export function CourseArtworkEditor({ storageKey, hasArtwork }: { storageKey: string; hasArtwork: boolean }) {
++  const picker = useRef<HTMLInputElement>(null);
++  const [saving, setSaving] = useState(false);
++  const [message, setMessage] = useState("");
++
++  async function save(file: File | null) {
++    setSaving(true);
++    setMessage("");
++    try {
++      const image = file ? await readArtworkFile(file) : null;
++      await updateArtwork(new Map([[storageKey, image]]));
++      setMessage(file ? "Cover saved." : "Default cover restored.");
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "The cover could not be saved.");
++    } finally {
++      setSaving(false);
++    }
++  }
++
++  return (
++    <div className="flex flex-wrap items-center gap-2">
++      <input
++        hidden
++        ref={picker}
++        type="file"
++        accept={artworkFileTypes}
++        onChange={(event) => {
++          const file = event.currentTarget.files?.[0];
++          event.currentTarget.value = "";
++          if (file) void save(file);
++        }}
++      />
++      <Button type="button" size="sm" variant="outline" disabled={saving} onClick={() => picker.current?.click()}>
++        {hasArtwork ? "Replace cover" : "Choose cover"}
++      </Button>
++      {hasArtwork && (
++        <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => void save(null)}>
++          Use default cover
++        </Button>
++      )}
++      <span role="status" className="text-xs text-muted-foreground">{saving ? "Saving cover…" : message}</span>
++    </div>
++  );
++}
++
++export function ImportCourseArtwork({ courses }: { courses: readonly ArtworkCourse[] }) {
++  const picker = useRef<HTMLInputElement>(null);
++  const [importing, setImporting] = useState(false);
++  const [message, setMessage] = useState("");
++
++  async function importFiles(files: File[]) {
++    setImporting(true);
++    setMessage("");
++    try {
++      const { matches, ambiguous } = matchArtworkFiles(courses, files);
++      const images = new Map<string, Blob>();
++      let invalid = 0;
++      for (const { course, file } of matches) {
++        try {
++          images.set(artworkKey(course), await readArtworkFile(file));
++        } catch {
++          invalid++;
++        }
++      }
++      const added = await updateArtwork(images, true);
++      const existing = images.size - added;
++      const notes = [
++        added ? `${added} ${added === 1 ? "cover" : "covers"} imported.` : "No new covers imported.",
++        existing ? `${existing} already had covers.` : "",
++        ambiguous ? `${ambiguous} ambiguous course matches skipped.` : "",
++        invalid ? `${invalid} images could not be opened or exceeded 12 MB.` : "",
++        matches.length === 0 && !ambiguous ? "Name each image to match its course title." : "",
++      ];
++      setMessage(notes.filter(Boolean).join(" "));
++    } catch {
++      setMessage("Covers could not be imported. Your existing covers are still available.");
++    } finally {
++      setImporting(false);
++    }
++  }
++
++  return (
++    <div className="flex flex-wrap items-center gap-2">
++      <input
++        hidden
++        ref={picker}
++        type="file"
++        multiple
++        accept={artworkFileTypes}
++        onChange={(event) => {
++          const files = Array.from(event.currentTarget.files ?? []);
++          event.currentTarget.value = "";
++          if (files.length) void importFiles(files);
++        }}
++      />
++      <Button type="button" size="sm" variant="outline" disabled={importing} onClick={() => picker.current?.click()}>
++        Import covers
++      </Button>
++      <span role="status" className="text-xs text-muted-foreground">{importing ? "Importing covers…" : message}</span>
++    </div>
++  );
++}
+diff --git a/src/components/dashboard/CourseCard.tsx b/src/components/dashboard/CourseCard.tsx
+index b75d79f..1c6be38 100644
+--- a/src/components/dashboard/CourseCard.tsx
++++ b/src/components/dashboard/CourseCard.tsx
+@@ -12,6 +12,8 @@ import { toggleBookmark } from "@/lib/store";
+ import { SPRING_BOUNCY } from "@/lib/constants";
+ import { ProgressRing } from "@/components/ui/progress-ring";
+ import { CourseCover } from "./CourseCover";
++import { useCourseArtwork } from "@/hooks/useCourseArtwork";
++import { artworkKey } from "@/lib/courseArtwork";
+ 
+ export function formatLastWatched(dateStr: string | null): string {
+   if (!dateStr) return "Never";
+@@ -37,6 +39,7 @@ export function coursePercent(course: Course): number {
+  */
+ export function CourseCard({ course, onBookmarkChange }: { course: Course; onBookmarkChange?: () => void }) {
+   const location = useLocation();
++  const artworkUrl = useCourseArtwork(artworkKey(course));
+   const percentage = coursePercent(course);
+   const isFromDrive = course.folderPath.startsWith("gdrive:");
+   const isFromServer = course.folderPath.startsWith("srv:");
+@@ -53,6 +56,8 @@ export function CourseCard({ course, onBookmarkChange }: { course: Course; onBoo
+           title={course.title}
+           author={course.author}
+           accentColor={course.accentColor}
++          artworkUrl={artworkUrl}
++          folderArtworkPath={course.thumbnailPath}
+           className="aspect-[16/10] rounded-2xl shadow-card transition-[filter] duration-200 group-hover:brightness-110"
+         />
+ 
+diff --git a/src/components/dashboard/CourseCover.tsx b/src/components/dashboard/CourseCover.tsx
+index 9a42fbb..c38e4fc 100644
+--- a/src/components/dashboard/CourseCover.tsx
++++ b/src/components/dashboard/CourseCover.tsx
+@@ -1,4 +1,5 @@
+-import { useId, type ReactNode } from "react";
++import { useId, useState, type ReactNode } from "react";
++import { convertFileSrc } from "@tauri-apps/api/core";
+ import { cn } from "@/lib/utils";
+ import { courseColor } from "@/lib/color";
+ 
+@@ -8,6 +9,8 @@ interface CourseCoverProps {
+   /** Printed on the cover, like a book jacket. Off for tiny thumbnails. */
+   author?: string;
+   showTitle?: boolean;
++  artworkUrl?: string;
++  folderArtworkPath?: string | null;
+   className?: string;
+   children?: ReactNode;
+ }
+@@ -83,7 +86,10 @@ const MOTIFS: Motif[] = [
+  * where white type on it clears AA (≥5:1 at the lightest corner), lit from the top-left; a motif chosen
+  * by hashing the title sits on top. Same course → same cover, always.
+  */
+-export function CourseCover({ title, accentColor, author, showTitle = true, className, children }: CourseCoverProps) {
++export function CourseCover({ title, accentColor, author, showTitle = true, artworkUrl, folderArtworkPath, className, children }: CourseCoverProps) {
++  const [failedArtwork, setFailedArtwork] = useState<string[]>([]);
++  const folderUrl = folderArtworkPath ? convertFileSrc(folderArtworkPath) : undefined;
++  const image = [artworkUrl, folderUrl].find((url) => url && !failedArtwork.includes(url));
+   const c = courseColor(accentColor);
+   const seed = hash(title);
+   const motif = MOTIFS[seed % MOTIFS.length];
+@@ -113,10 +119,26 @@ export function CourseCover({ title, accentColor, author, showTitle = true, clas
+         <rect width="160" height="100" fill={`url(#${id}-sheen)`} />
+       </svg>
+ 
++      {image && (
++        <img
++          alt=""
++          src={image}
++          className="absolute inset-0 size-full bg-black object-contain"
++          onError={() => setFailedArtwork((failed) => [...failed, image])}
++        />
++      )}
++
+       {/* Hairline inner edge: covers read as physical objects, not holes in the page */}
+       <div aria-hidden="true" className="pointer-events-none absolute inset-0 rounded-[inherit] ring-1 ring-inset ring-white/10" />
+ 
+-      {showTitle && (
++      {showTitle && image && (
++        <div aria-hidden="true" className="absolute inset-x-0 bottom-0 bg-black/80 px-2.5 py-1.5 text-white">
++          <span className="line-clamp-2 font-heading text-[clamp(12px,5cqw,24px)] leading-tight font-semibold">
++            {title}
++          </span>
++        </div>
++      )}
++      {showTitle && !image && (
+         <div aria-hidden="true" className="absolute inset-0 flex flex-col justify-between p-[6cqw] text-white">
+           <span className="line-clamp-3 max-w-[85%] font-heading text-[clamp(14px,7.4cqw,44px)] leading-[1.08] font-semibold tracking-[-0.02em] text-balance">
+             {title}
+diff --git a/src/components/dashboard/FeaturedCourse.tsx b/src/components/dashboard/FeaturedCourse.tsx
+index b4ec3c1..c2361b7 100644
+--- a/src/components/dashboard/FeaturedCourse.tsx
++++ b/src/components/dashboard/FeaturedCourse.tsx
+@@ -6,6 +6,8 @@ import type { Course, CourseDetail, Lesson } from "@/types";
+ import { getCourseDetail } from "@/lib/store";
+ import { ProgressBar } from "@/components/ui/ProgressBar";
+ import { CourseCover } from "./CourseCover";
++import { useCourseArtwork } from "@/hooks/useCourseArtwork";
++import { artworkKey } from "@/lib/courseArtwork";
+ import { coursePercent, formatLastWatched } from "./CourseCard";
+ 
+ interface FeaturedCourseProps {
+@@ -59,6 +61,7 @@ export function FeaturedCourse({ course, className }: FeaturedCourseProps) {
+     };
+   }, [course.id, course.completedLessons]);
+ 
++  const artworkUrl = useCourseArtwork(artworkKey(course));
+   const href = `/course/${course.id}?from=${encodeURIComponent(location.pathname + location.search)}`;
+ 
+   return (
+@@ -73,6 +76,8 @@ export function FeaturedCourse({ course, className }: FeaturedCourseProps) {
+         title={course.title}
+         author={course.author}
+         accentColor={course.accentColor}
++        artworkUrl={artworkUrl}
++        folderArtworkPath={course.thumbnailPath}
+         className="aspect-[16/10] md:aspect-auto md:min-h-72"
+       />
+ 
+diff --git a/src/components/settings/PrimaryFolderSetting.tsx b/src/components/settings/PrimaryFolderSetting.tsx
+new file mode 100644
+index 0000000..a4b0bd6
+--- /dev/null
++++ b/src/components/settings/PrimaryFolderSetting.tsx
+@@ -0,0 +1,72 @@
++import { useEffect, useState, useSyncExternalStore } from "react";
++import { FolderOpenIcon } from "@phosphor-icons/react";
++import { open } from "@tauri-apps/plugin-dialog";
++import { Button } from "@/components/ui/button";
++import { SettingRow } from "@/components/settings/SettingsPrimitives";
++import {
++  getPrimaryFolder, onPrimaryScanComplete, readPrimaryScanState, scanPrimaryFolder,
++  setPrimaryFolder, subscribePrimaryScanState,
++} from "@/lib/primaryFolder";
++
++export function PrimaryFolderSetting({ onScan }: { onScan: () => void }) {
++  const [folder, setFolder] = useState<string | null>(null);
++  const [busy, setBusy] = useState(true);
++  const [error, setError] = useState<string | null>(null);
++  const scan = useSyncExternalStore(subscribePrimaryScanState, readPrimaryScanState);
++
++  useEffect(() => {
++    void getPrimaryFolder().then(setFolder).catch((error: unknown) => setError(String(error))).finally(() => setBusy(false));
++  }, []);
++  useEffect(() => onPrimaryScanComplete(onScan), [onScan]);
++
++  async function changeFolder(choose: boolean) {
++    setBusy(true);
++    setError(null);
++    try {
++      const path = choose ? await open({ directory: true, multiple: false, title: "Choose Primary Course Folder" }) : null;
++      if (choose && !path) return;
++      const next = await setPrimaryFolder(path);
++      setFolder(next);
++      if (next) void scanPrimaryFolder();
++    } catch (error) {
++      setError(String(error));
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  return (
++    <SettingRow
++      icon={<FolderOpenIcon />}
++      label="Primary course folder"
++      description={(
++        <span className="block">
++          {folder && <span className="block max-w-lg truncate select-text" title={folder}>{folder}</span>}
++          <span className="block">Imports new course folders while Ckourse is open.</span>
++          <span className="block" role="status">
++            {error || (folder && (scan.scanning ? "Scanning…" : scan.error || (scan.report && (
++              `${scan.report.imported} ${scan.report.imported === 1 ? "course" : "courses"} imported.`
++              + (scan.report.failed.length ? ` Could not import: ${scan.report.failed.join("; ")}` : "")
++            ))))}
++          </span>
++        </span>
++      )}
++    >
++      <span className="flex flex-wrap items-center gap-2">
++        <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void changeFolder(true)}>
++          {folder ? "Change folder" : "Choose folder"}
++        </Button>
++        {folder && (
++          <>
++            <Button type="button" variant="ghost" size="sm" disabled={busy || scan.scanning} onClick={() => void scanPrimaryFolder()}>
++              Scan now
++            </Button>
++            <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void changeFolder(false)}>
++              Stop watching
++            </Button>
++          </>
++        )}
++      </span>
++    </SettingRow>
++  );
++}
+diff --git a/src/hooks/useCourseArtwork.ts b/src/hooks/useCourseArtwork.ts
+new file mode 100644
+index 0000000..7e6a874
+--- /dev/null
++++ b/src/hooks/useCourseArtwork.ts
+@@ -0,0 +1,29 @@
++import { useEffect, useState } from "react";
++import { readArtwork, watchArtwork } from "@/lib/courseArtwork";
++
++export function useCourseArtwork(key?: string) {
++  const [artwork, setArtwork] = useState<{ key: string; url: string }>();
++
++  useEffect(() => {
++    if (!key) return;
++    let version = 0;
++    let url: string | undefined;
++    const refresh = async () => {
++      const request = ++version;
++      const image = await readArtwork(key).catch(() => undefined);
++      if (request !== version) return;
++      if (url) URL.revokeObjectURL(url);
++      url = image ? URL.createObjectURL(image) : undefined;
++      setArtwork(url ? { key, url } : undefined);
++    };
++    const unsubscribe = watchArtwork(key, refresh);
++    void refresh();
++    return () => {
++      version++;
++      unsubscribe();
++      if (url) URL.revokeObjectURL(url);
++    };
++  }, [key]);
++
++  return artwork?.key === key ? artwork?.url : undefined;
++}
+diff --git a/src/lib/courseArtwork.ts b/src/lib/courseArtwork.ts
+new file mode 100644
+index 0000000..7a0b757
+--- /dev/null
++++ b/src/lib/courseArtwork.ts
+@@ -0,0 +1,144 @@
++export interface ArtworkCourse {
++  id: number;
++  folderPath: string;
++  title: string;
++}
++
++export const artworkFileTypes = ".jpg,.jpeg,.png,.webp";
++const fileExtension = /\.(jpe?g|png|webp)$/i;
++const coversStore = "covers";
++const changed = new EventTarget();
++let opening: Promise<IDBDatabase> | undefined;
++
++export function artworkKey(course: Pick<ArtworkCourse, "id" | "folderPath">) {
++  return JSON.stringify([course.id, course.folderPath]);
++}
++
++function matchName(name: string) {
++  return name.trim().normalize("NFC").toLowerCase();
++}
++
++export function matchArtworkFiles<T extends Pick<File, "name">>(courses: readonly ArtworkCourse[], files: readonly T[]) {
++  const filesByTitle = new Map<string, T[]>();
++  for (const file of files) {
++    if (!fileExtension.test(file.name)) continue;
++    const title = matchName(file.name.replace(fileExtension, ""));
++    const group = filesByTitle.get(title) ?? [];
++    group.push(file);
++    filesByTitle.set(title, group);
++  }
++
++  const courseCounts = new Map<string, number>();
++  for (const course of courses) {
++    const title = matchName(course.title);
++    courseCounts.set(title, (courseCounts.get(title) ?? 0) + 1);
++  }
++
++  const matches: { course: ArtworkCourse; file: T }[] = [];
++  let ambiguous = 0;
++  for (const course of courses) {
++    const title = matchName(course.title);
++    const filesForCourse = filesByTitle.get(title);
++    if (!filesForCourse) continue;
++    if (filesForCourse.length !== 1 || courseCounts.get(title) !== 1) {
++      ambiguous++;
++      continue;
++    }
++    matches.push({ course, file: filesForCourse[0] });
++  }
++  return { matches, ambiguous };
++}
++
++function database() {
++  opening ??= new Promise<IDBDatabase>((resolve, reject) => {
++    const request = indexedDB.open("ckourse-course-artwork", 1);
++    request.onupgradeneeded = () => request.result.createObjectStore(coversStore);
++    request.onerror = () => reject(request.error);
++    request.onsuccess = () => {
++      const db = request.result;
++      db.onversionchange = db.onclose = () => {
++        db.close();
++        opening = undefined;
++      };
++      resolve(db);
++    };
++  }).catch((error) => {
++    opening = undefined;
++    throw error;
++  });
++  return opening;
++}
++
++export async function readArtwork(key: string): Promise<Blob | undefined> {
++  const db = await database();
++  return new Promise((resolve, reject) => {
++    const request = db.transaction(coversStore).objectStore(coversStore).get(key);
++    request.onsuccess = () => resolve(request.result instanceof Blob ? request.result : undefined);
++    request.onerror = () => reject(request.error);
++  });
++}
++
++export function watchArtwork(key: string, listener: () => void) {
++  changed.addEventListener(key, listener);
++  return () => changed.removeEventListener(key, listener);
++}
++
++export async function readArtworkFile(file: File): Promise<Blob> {
++  if (!fileExtension.test(file.name) || file.size > 12 * 1024 * 1024) {
++    throw new Error("Choose a JPEG, PNG, or WebP image up to 12 MB.");
++  }
++
++  const extension = file.name.match(fileExtension)?.[1].toLowerCase();
++  const type = extension === "jpg" || extension === "jpeg" ? "image/jpeg" : `image/${extension}`;
++  const bitmap = await createImageBitmap(file.slice(0, file.size, type)).catch(() => {
++    throw new Error("This image could not be opened.");
++  });
++
++  try {
++    const ratio = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
++    const canvas = document.createElement("canvas");
++    canvas.width = Math.max(1, Math.round(bitmap.width * ratio));
++    canvas.height = Math.max(1, Math.round(bitmap.height * ratio));
++    const context = canvas.getContext("2d");
++    if (!context) throw new Error("This image could not be prepared.");
++    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
++    return await new Promise<Blob>((resolve, reject) => {
++      canvas.toBlob((blob) => {
++        if (blob) resolve(blob);
++        else reject(new Error("This image could not be prepared."));
++      }, "image/webp", 0.92);
++    });
++  } finally {
++    bitmap.close();
++  }
++}
++
++export async function updateArtwork(entries: ReadonlyMap<string, Blob | null>, onlyMissing = false) {
++  if (entries.size === 0) return 0;
++  const db = await database();
++  const updated = await new Promise<string[]>((resolve, reject) => {
++    const transaction = db.transaction(coversStore, "readwrite");
++    const store = transaction.objectStore(coversStore);
++    const updates: string[] = [];
++    transaction.oncomplete = () => resolve(updates);
++    transaction.onabort = () => reject(transaction.error ?? new Error("The cover update did not finish."));
++
++    for (const [key, image] of entries) {
++      const write = () => {
++        if (image) store.put(image, key);
++        else store.delete(key);
++        updates.push(key);
++      };
++      if (onlyMissing) {
++        const existing = store.getKey(key);
++        existing.onsuccess = () => {
++          if (existing.result === undefined) write();
++        };
++      } else {
++        write();
++      }
++    }
++  });
++  for (const key of updated) changed.dispatchEvent(new Event(key));
++  return updated.length;
++}
+diff --git a/src/lib/primaryFolder.ts b/src/lib/primaryFolder.ts
+new file mode 100644
+index 0000000..c540dc7
+--- /dev/null
++++ b/src/lib/primaryFolder.ts
+@@ -0,0 +1,62 @@
++import { invoke } from "@tauri-apps/api/core";
++import { DEFAULT_COURSE_COLOR } from "@/lib/color";
++
++interface ScanReport {
++  imported: number;
++  failed: string[];
++}
++
++export interface ScanState {
++  scanning: boolean;
++  report: ScanReport | null;
++  error: string | null;
++}
++
++const events = new EventTarget();
++let state: ScanState = { scanning: false, report: null, error: null };
++let running: Promise<void> | undefined;
++
++export function readPrimaryScanState() {
++  return state;
++}
++
++export function subscribePrimaryScanState(listener: () => void) {
++  events.addEventListener("state", listener);
++  return () => events.removeEventListener("state", listener);
++}
++
++export function onPrimaryScanComplete(listener: () => void) {
++  events.addEventListener("complete", listener);
++  return () => events.removeEventListener("complete", listener);
++}
++
++function publish(next: ScanState) {
++  state = next;
++  events.dispatchEvent(new Event("state"));
++}
++
++export function scanPrimaryFolder(): Promise<void> {
++  if (!running) {
++    running = invoke<ScanReport | null>("scan_primary_course_folder", { accentColor: DEFAULT_COURSE_COLOR })
++      .then((report) => {
++        publish({ scanning: false, report, error: null });
++        if (report) events.dispatchEvent(new Event("complete"));
++      })
++      .catch((error: unknown) => {
++        publish({ scanning: false, report: null, error: error instanceof Error ? error.message : String(error) });
++      })
++      .finally(() => { running = undefined; });
++    publish({ ...state, scanning: true });
++  }
++  return running;
++}
++
++export function getPrimaryFolder() {
++  return invoke<string | null>("get_primary_course_folder");
++}
++
++export async function setPrimaryFolder(folderPath: string | null) {
++  await invoke("set_primary_course_folder", { folderPath });
++  await running;
++  return getPrimaryFolder();
++}
+diff --git a/src/lib/store.ts b/src/lib/store.ts
+index 63db16d..4aa6af7 100644
+--- a/src/lib/store.ts
++++ b/src/lib/store.ts
+@@ -43,8 +43,9 @@ export async function getCourse(courseId: number): Promise<Course | null> {
+ 
+ export async function getCourseDetail(
+   courseId: number,
++  refreshLocalFiles = false,
+ ): Promise<CourseDetail | null> {
+-  return invoke<CourseDetail | null>("get_course_detail", { courseId });
++  return invoke<CourseDetail | null>("get_course_detail", { courseId, refreshLocalFiles });
+ }
+ 
+ export async function importCourse(
+diff --git a/src/pages/Bookmarks.tsx b/src/pages/Bookmarks.tsx
+index 6d0fb36..d828cc8 100644
+--- a/src/pages/Bookmarks.tsx
++++ b/src/pages/Bookmarks.tsx
+@@ -1,6 +1,7 @@
+ import { useState, useEffect, useCallback } from "react";
+ import { Link } from "react-router-dom";
+ import { usePageVisible } from "@/hooks/usePageVisible";
++import { onPrimaryScanComplete } from "@/lib/primaryFolder";
+ import {
+   BookmarkSimpleIcon as BookmarkSimple,
+   HeartIcon as Heart,
+@@ -40,6 +41,8 @@ export function Bookmarks({ className }: BookmarksProps) {
+     reload().finally(() => setLoading(false));
+   }, [reload]);
+ 
++  useEffect(() => onPrimaryScanComplete(() => { void reload().catch(() => {}); }), [reload]);
++
+   // Refresh data when page becomes visible again (keep-alive)
+   usePageVisible("/bookmarks", reload);
+ 
+diff --git a/src/pages/CourseDetail.test.tsx b/src/pages/CourseDetail.test.tsx
+new file mode 100644
+index 0000000..9daafcc
+--- /dev/null
++++ b/src/pages/CourseDetail.test.tsx
+@@ -0,0 +1,78 @@
++import { cleanup, fireEvent, render } from "@testing-library/react";
++import { afterEach, expect, it, vi } from "vitest";
++import { MemoryRouter, Route, Routes } from "react-router-dom";
++import type { Course, CourseDetail as CourseData } from "@/types";
++import { CourseDetail } from "./CourseDetail";
++
++const course: Course = {
++  id: 1, title: "Editing course", author: "Instructor", totalLessons: 1,
++  completedLessons: 0, accentColor: "#61DAFB", status: "in-progress", lastWatched: null,
++  category: "other", folderPath: "/library/course", description: null,
++  thumbnailPath: null, bookmarked: false,
++};
++const data: CourseData = {
++  courseId: 1, totalDuration: 3,
++  resources: [{ id: 5, lessonId: 2, title: "Lesson worksheet", type: "pdf", path: "/library/course/Module 1/Lesson 1/worksheet.pdf" }],
++  sections: [{ id: 1, title: "Module 1", lessons: [{
++    id: 2, title: "Lesson 1", duration: 3, completed: false, favorited: false,
++    isLastWatched: true, lastPosition: 15, videoPath: "/library/course/Module 1/Lesson 1/lesson.mp4",
++  }] }],
++};
++
++vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
++  ...await importOriginal<typeof import("@tauri-apps/api/core")>(),
++  convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
++}));
++vi.mock("@/lib/posthog", () => ({ reportError: vi.fn() }));
++vi.mock("@/components/LoadingAnimation", () => ({ LoadingAnimation: () => null }));
++vi.mock("@/lib/pdf", () => ({ openPdfDocument: vi.fn() }));
++vi.mock("@/lib/store", async (importOriginal) => ({
++  ...await importOriginal<typeof import("@/lib/store")>(),
++  getCourse: async () => course,
++  getCourseDetail: async () => data,
++  setLastWatched: async () => {},
++  getCourseNotes: async () => [],
++  getLessonSubtitles: async () => [],
++  saveLessonPosition: async () => {},
++  readResource: () => new Promise(() => {}),
++}));
++
++afterEach(() => {
++  cleanup();
++  vi.restoreAllMocks();
++  vi.unstubAllGlobals();
++});
++
++it("opens a nested PDF in the lesson area and returns to the same paused video", async () => {
++  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
++  const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
++  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
++  vi.spyOn(HTMLMediaElement.prototype, "paused", "get").mockReturnValue(false);
++  const view = render(
++    <MemoryRouter initialEntries={["/course/1"]}>
++      <Routes><Route path="/course/:courseId" element={<CourseDetail />} /></Routes>
++    </MemoryRouter>,
++  );
++  await view.findByRole("heading", { name: "Editing course" });
++  const video = view.container.querySelector("video")!;
++  video.currentTime = 37;
++  fireEvent.click(view.getByText("Resources"));
++  fireEvent.click(view.getAllByRole("button", { name: /Lesson worksheet/ })[0]);
++
++  const pdf = view.getByRole("region", { name: "PDF: Lesson worksheet" });
++  expect(view.queryByRole("dialog")).toBeNull();
++  expect(video.closest("[hidden]")).not.toBeNull();
++  expect(pause).toHaveBeenCalled();
++  expect(pdf.parentElement?.previousElementSibling?.contains(video)).toBe(true);
++  const pauseCount = pause.mock.calls.length;
++  fireEvent.keyDown(pdf, { key: "k" });
++  expect(play).not.toHaveBeenCalled();
++  expect(pause).toHaveBeenCalledTimes(pauseCount);
++
++  fireEvent.click(view.getByRole("button", { name: "Video" }));
++  expect(view.queryByRole("region", { name: "PDF: Lesson worksheet" })).toBeNull();
++  expect(view.container.querySelector("video")).toBe(video);
++  expect(video.closest("[hidden]")).toBeNull();
++  expect(video.currentTime).toBe(37);
++  expect(play).not.toHaveBeenCalled();
++});
+diff --git a/src/pages/CourseDetail.tsx b/src/pages/CourseDetail.tsx
+index bc6b07e..6ad1ec6 100644
+--- a/src/pages/CourseDetail.tsx
++++ b/src/pages/CourseDetail.tsx
+@@ -78,20 +78,19 @@ export function CourseDetail({ className }: CourseDetailProps) {
+   const [loadError, setLoadError] = useState(false);
+   const [editing, setEditing] = useState(false);
+ 
+-  const reload = useCallback(() => {
+-    if (!isValidId) return Promise.resolve();
+-    return Promise.all([getCourse(numericId), getCourseDetail(numericId)]).then(
+-      ([c, d]) => {
+-        setCourse(c);
+-        setCourseData(d);
+-        setLoadError(false);
+-      },
+-    );
++  const reload = useCallback(async (refreshLocalFiles = false) => {
++    if (!isValidId) return;
++    const [c, d] = refreshLocalFiles
++      ? await getCourseDetail(numericId, true).then(async (detail) => [await getCourse(numericId), detail] as const)
++      : await Promise.all([getCourse(numericId), getCourseDetail(numericId)]);
++    setCourse(c);
++    setCourseData(d);
++    setLoadError(false);
+   }, [numericId, isValidId]);
+ 
+   const initialLoad = useCallback(() => {
+     setLoading(true);
+-    reload()
++    reload(true)
+       .catch((err) => {
+         reportError(err, "CourseDetail.load", { courseId: numericId });
+         setLoadError(true);
+@@ -113,7 +112,7 @@ export function CourseDetail({ className }: CourseDetailProps) {
+       hasMountedRef.current = true;
+       return;
+     }
+-    reload();
++    reload(true);
+   }, [isVisible, reload]);
+ 
+   if (loading) {
+@@ -242,6 +241,7 @@ function CourseDetailInner({
+   // Sync active lesson when navigating to a specific lesson (e.g. from favorites)
+   useEffect(() => {
+     if (initialLessonId && allLessons.some((l) => l.id === initialLessonId)) {
++      setOpenPdf(null);
+       setActiveLessonId(initialLessonId);
+     }
+   }, [initialLessonId, navKey]);
+@@ -266,6 +266,11 @@ function CourseDetailInner({
+   const [videoTime, setVideoTime] = useState(0);
+   const videoTimeRef = useRef(0);
+   const videoPlayerRef = useRef<VideoPlayerHandle>(null);
++  const videoAreaRef = useRef<HTMLDivElement>(null);
++  const showVideo = useCallback(() => {
++    setOpenPdf(null);
++    requestAnimationFrame(() => videoAreaRef.current?.focus({ preventScroll: true }));
++  }, []);
+ 
+   // Arriving from a note's timestamp: land on that moment once its lesson is the active one.
+   // The player holds the seek until the video is ready, so the resume position can't override it.
+@@ -369,6 +374,8 @@ function CourseDetailInner({
+ 
+   const handleSelectLesson = useCallback(
+     async (lesson: Lesson) => {
++      if (openPdf) showVideo();
++      if (lesson.id === activeLesson?.id && openPdf) return;
+       // Save position of current lesson before switching
+       if (activeLesson && videoTimeRef.current > 0) {
+         saveLessonPosition(activeLesson.id, videoTimeRef.current).catch((err) =>
+@@ -386,7 +393,7 @@ function CourseDetailInner({
+       await setLastWatched(course.id, lesson.id);
+       await onDataChange();
+     },
+-    [course.id, activeLesson?.id, onDataChange],
++    [course.id, activeLesson?.id, onDataChange, openPdf, showVideo],
+   );
+ 
+   const handlePlayStateChange = useCallback(
+@@ -420,6 +427,7 @@ function CourseDetailInner({
+           }),
+         );
+       }
++      if (openPdf) showVideo();
+       setActiveLessonId(next.id);
+       setVideoTime(0);
+       videoTimeRef.current = 0;
+@@ -427,7 +435,7 @@ function CourseDetailInner({
+       await setLastWatched(course.id, next.id);
+       await onDataChange();
+     }
+-  }, [activeLesson, allLessons, course.id, onDataChange]);
++  }, [activeLesson, allLessons, course.id, onDataChange, openPdf, showVideo]);
+ 
+   const handleToggleComplete = useCallback(
+     async (lessonId: number) => {
+@@ -560,6 +568,7 @@ function CourseDetailInner({
+   const handleTimestampClick = useCallback(
+     (seconds: number, lessonId: number) => {
+       if (activeLesson && activeLesson.id === lessonId) {
++        if (openPdf) showVideo();
+         // Same lesson — just seek
+         videoPlayerRef.current?.seekTo(seconds);
+       } else {
+@@ -572,7 +581,7 @@ function CourseDetailInner({
+         });
+       }
+     },
+-    [activeLesson, allLessons],
++    [activeLesson, allLessons, openPdf, showVideo],
+   );
+ 
+   const confirmTimestampNav = useCallback(async () => {
+@@ -591,6 +600,7 @@ function CourseDetailInner({
+       );
+     }
+ 
++    if (openPdf) showVideo();
+     setActiveLessonId(lessonId);
+     setVideoTime(0);
+     videoTimeRef.current = 0;
+@@ -605,11 +615,12 @@ function CourseDetailInner({
+         videoPlayerRef.current?.seekTo(seconds);
+       }, 200);
+     });
+-  }, [pendingTimestampNav, activeLesson, allLessons, course.id, onDataChange]);
++  }, [pendingTimestampNav, activeLesson, allLessons, course.id, onDataChange, openPdf, showVideo]);
+ 
+   const handleOpenResource = (resource: Resource) => {
+     if (resource.type === "pdf") {
+       videoPlayerRef.current?.pause();
++      setAutoPlay(false);
+       setOpenPdf(resource);
+       return;
+     }
+@@ -714,25 +725,40 @@ function CourseDetailInner({
+             </div>
+           </div>
+ 
+-          <VideoPlayer
+-            ref={videoPlayerRef}
+-            lesson={activeLesson}
+-            subtitles={subtitles}
+-            hasNext={!!hasNext}
+-            accentColor={course.accentColor}
+-            autoPlay={autoPlay}
+-            autoSkipEnabled={settings.autoplay_next}
+-            autoSkipSeconds={settings.autoplay_delay_secs}
+-            initialTime={settingsLoaded ? (settings.resume_position ? activeLesson?.lastPosition : 0) : null}
+-            defaultSpeed={settings.default_speed}
+-            defaultVolume={settings.default_volume}
+-            skipSeconds={settings.skip_forward_secs}
+-            onTimeUpdate={handleTimeUpdate}
+-            onDurationChange={handleDurationChange}
+-            onPlayStateChange={handlePlayStateChange}
+-            onEnded={handleVideoEnded}
+-            onNext={handleNextLesson}
+-          />
++          <div ref={videoAreaRef} hidden={!!openPdf} tabIndex={-1} className="outline-none">
++            <VideoPlayer
++              ref={videoPlayerRef}
++              lesson={activeLesson}
++              subtitles={subtitles}
++              hasNext={!!hasNext}
++              accentColor={course.accentColor}
++              autoPlay={autoPlay && !openPdf}
++              suspended={!!openPdf}
++              autoSkipEnabled={settings.autoplay_next}
++              autoSkipSeconds={settings.autoplay_delay_secs}
++              initialTime={settingsLoaded ? (settings.resume_position ? activeLesson?.lastPosition : 0) : null}
++              defaultSpeed={settings.default_speed}
++              defaultVolume={settings.default_volume}
++              skipSeconds={settings.skip_forward_secs}
++              onTimeUpdate={handleTimeUpdate}
++              onDurationChange={handleDurationChange}
++              onPlayStateChange={handlePlayStateChange}
++              onEnded={handleVideoEnded}
++              onNext={handleNextLesson}
++            />
++          </div>
++          {openPdf && (
++            <div className="aspect-video min-h-72 w-full">
++              <PdfViewer
++                key={openPdf.id}
++                resource={openPdf}
++                onClose={showVideo}
++                onOpenExternally={
++                  isRemotePath(openPdf.path) ? undefined : () => void openExternally(openPdf)
++                }
++              />
++            </div>
++          )}
+ 
+           {activeLesson && (
+             <div className="mt-6 flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
+@@ -891,16 +917,6 @@ function CourseDetailInner({
+         </div>
+       </div>
+ 
+-      {openPdf && (
+-        <PdfViewer
+-          resource={openPdf}
+-          onClose={() => setOpenPdf(null)}
+-          onOpenExternally={
+-            isRemotePath(openPdf.path) ? undefined : () => void openExternally(openPdf)
+-          }
+-        />
+-      )}
+-
+       <CourseCelebration
+         show={showCelebration}
+         onDone={() => setShowCelebration(false)}
+diff --git a/src/pages/Dashboard.tsx b/src/pages/Dashboard.tsx
+index f72dccb..8c795f6 100644
+--- a/src/pages/Dashboard.tsx
++++ b/src/pages/Dashboard.tsx
+@@ -1,6 +1,7 @@
+ import { useState, useMemo, useEffect, useCallback } from "react";
+ import { useNavigate, useSearchParams } from "react-router-dom";
+ import { usePageVisible } from "@/hooks/usePageVisible";
++import { onPrimaryScanComplete } from "@/lib/primaryFolder";
+ import {
+   MagnifyingGlassIcon as MagnifyingGlass,
+   PlusIcon as Plus,
+@@ -8,6 +9,7 @@ import {
+ } from "@phosphor-icons/react";
+ import { cn } from "@/lib/utils";
+ import { CourseCard } from "@/components/dashboard/CourseCard";
++import { ImportCourseArtwork } from "@/components/dashboard/CourseArtworkControls";
+ import { FeaturedCourse } from "@/components/dashboard/FeaturedCourse";
+ import { EmptyLibrary } from "@/components/dashboard/EmptyLibrary";
+ import { SearchInput } from "@/components/ui/search-input";
+@@ -122,6 +124,8 @@ export function Dashboard({ className }: DashboardProps) {
+     loadCourses(true);
+   }, [loadCourses]);
+ 
++  useEffect(() => onPrimaryScanComplete(() => loadCourses()), [loadCourses]);
++
+   // The library's old "saved only" filter is the Saved page now
+   const legacyBookmarkFilter = searchParams.get("bm") === "1";
+   useEffect(() => {
+@@ -247,6 +251,7 @@ export function Dashboard({ className }: DashboardProps) {
+           <h2 id="library-title" className="mr-2 font-heading text-[22px] font-semibold text-foreground">
+             Library
+           </h2>
++          <ImportCourseArtwork courses={courses} />
+           <SegmentedControl
+             aria-label="Filter by status"
+             value={status}
+diff --git a/src/pages/Settings.tsx b/src/pages/Settings.tsx
+index 4235300..3002840 100644
+--- a/src/pages/Settings.tsx
++++ b/src/pages/Settings.tsx
+@@ -39,6 +39,7 @@ import { useUpdater } from "@/hooks/useUpdater";
+ import { getVersion } from "@tauri-apps/api/app";
+ import { revealItemInDir } from "@tauri-apps/plugin-opener";
+ import { AppearanceSection } from "@/components/settings/AppearanceSection";
++import { PrimaryFolderSetting } from "@/components/settings/PrimaryFolderSetting";
+ 
+ /** One figure in the library summary: the number carries it, the label whispers. */
+ function Figure({ label, value }: { label: string; value: number }) {
+@@ -574,6 +575,7 @@ export function Settings({ className }: SettingsProps) {
+         </SettingsGroup>
+ 
+         <SettingsGroup title="Library">
++          <PrimaryFolderSetting onScan={() => { void loadStats().catch(() => {}); }} />
+           {stats && (
+             <div className="grid grid-cols-3 gap-x-4 gap-y-6 px-5 py-5 sm:grid-cols-6">
+               <Figure label="Courses" value={stats.totalCourses} />
