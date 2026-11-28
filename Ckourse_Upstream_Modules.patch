@@ -1,0 +1,532 @@
+diff --git a/README.md b/README.md
+index a7eb6fa..904a8ec 100644
+--- a/README.md
++++ b/README.md
+@@ -4,7 +4,7 @@
+ 
+ **A desktop course player for the courses you already own.**
+ 
+-Import a course from a local folder, Google Drive, or your own server. Ckourse works out the structure, plays it, and keeps track of where you stopped.
++Import a course from a local folder, Google Drive, or your own server. Ckourse works out the structure, plays it, and keeps track of where you stopped. Reopen an existing local course to pick up newly added lessons and sections while keeping your progress.
+ 
+ [![Latest release](https://img.shields.io/github/v/release/redaantar/ckourse?label=release)](https://github.com/redaantar/ckourse/releases)
+ [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+diff --git a/src-tauri/src/commands/courses.rs b/src-tauri/src/commands/courses.rs
+index bfe3440..d2c32e9 100644
+--- a/src-tauri/src/commands/courses.rs
++++ b/src-tauri/src/commands/courses.rs
+@@ -1,7 +1,7 @@
+ use std::path::Path;
+ 
+ use crate::db::{self, DbState, SaveCourseInput};
+-use crate::parser;
++use crate::{local_lessons, parser};
+ 
+ #[tauri::command]
+ pub async fn parse_course_folder(folder_path: String) -> Result<parser::ParsedCourse, String> {
+@@ -32,12 +32,56 @@ pub fn get_course(state: tauri::State<'_, DbState>, course_id: i64) -> Result<Op
+ }
+ 
+ #[tauri::command]
+-pub fn get_course_detail(
++pub async fn get_course_detail(
+     state: tauri::State<'_, DbState>,
++    app: tauri::AppHandle,
+     course_id: i64,
++    refresh_local_files: Option<bool>,
+ ) -> Result<Option<db::CourseDetail>, String> {
+-    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+-    db::get_course_detail(&conn, course_id).map_err(|e| e.to_string())
++    if refresh_local_files != Some(true) {
++        let conn = state.conn.lock().map_err(|e| e.to_string())?;
++        return db::get_course_detail(&conn, course_id).map_err(|e| e.to_string());
++    }
++
++    use rusqlite::OptionalExtension;
++    use tauri::Manager;
++    tauri::async_runtime::spawn_blocking(move || {
++        let state = app.state::<DbState>();
++        let (root, known_videos) = {
++            let conn = state.conn.lock().map_err(|e| e.to_string())?;
++            let root: Option<String> = conn.query_row(
++                "SELECT folder_path FROM courses WHERE id = ?1 AND source_type = 'local'",
++                [course_id],
++                |row| row.get(0),
++            ).optional().map_err(|e| e.to_string())?;
++            let mut stmt = conn.prepare(
++                "SELECT l.video_path FROM lessons l JOIN sections s ON l.section_id = s.id WHERE s.course_id = ?1",
++            ).map_err(|e| e.to_string())?;
++            let known = stmt.query_map([course_id], |row| row.get::<_, String>(0))
++                .map_err(|e| e.to_string())?.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?;
++            (root, known)
++        };
++        if let Some(root) = root {
++            let path = Path::new(&root);
++            let parsed = if path.is_absolute() {
++                parser::parse_folder_for_refresh(path, &known_videos).ok()
++            } else {
++                None
++            };
++            let conn = state.conn.lock().map_err(|e| e.to_string())?;
++            if let Some(parsed) = parsed {
++                let has_new_lessons = parsed.sections.iter().flat_map(|section| &section.lessons)
++                    .any(|lesson| !known_videos.contains(&lesson.video_path));
++                if has_new_lessons {
++                    local_lessons::add_missing(&conn, course_id, &parsed).map_err(|e| e.to_string())?;
++                }
++            }
++            db::get_course_detail(&conn, course_id).map_err(|e| e.to_string())
++        } else {
++            let conn = state.conn.lock().map_err(|e| e.to_string())?;
++            db::get_course_detail(&conn, course_id).map_err(|e| e.to_string())
++        }
++    }).await.map_err(|e| e.to_string())?
+ }
+ 
+ #[tauri::command]
+diff --git a/src-tauri/src/db.rs b/src-tauri/src/db.rs
+index 46c778d..efe9596 100644
+--- a/src-tauri/src/db.rs
++++ b/src-tauri/src/db.rs
+@@ -405,35 +405,46 @@ fn save_parsed_course_inner(
+         let section_id = conn.last_insert_rowid();
+ 
+         for lesson in &section.lessons {
+-            conn.execute(
+-                "INSERT INTO lessons (section_id, title, video_path, sort_order, completed, is_last_watched, duration)
+-                 VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
+-                params![section_id, lesson.title, lesson.video_path, lesson.order, (lesson.duration_secs / 60) as i64],
+-            )?;
+-            let lesson_id = conn.last_insert_rowid();
+-
+-            // Subtitles
+-            for sub in &lesson.subtitles {
+-                conn.execute(
+-                    "INSERT INTO subtitles (lesson_id, path, language, is_positional_match) VALUES (?1, ?2, ?3, ?4)",
+-                    params![lesson_id, sub.path, sub.language, sub.is_positional_match as i32],
+-                )?;
+-            }
+-
+-            // Lesson-level resources
+-            for r in &lesson.resources {
+-                let rt = format!("{:?}", r.resource_type).to_lowercase();
+-                conn.execute(
+-                    "INSERT INTO resources (course_id, lesson_id, title, path, resource_type) VALUES (?1, ?2, ?3, ?4, ?5)",
+-                    params![course_id, lesson_id, r.title, r.path, rt],
+-                )?;
+-            }
++            insert_parsed_lesson(conn, course_id, section_id, lesson, lesson.order)?;
+         }
+     }
+ 
+     Ok(course_id)
+ }
+ 
++pub(crate) fn insert_parsed_lesson(
++    conn: &Connection,
++    course_id: i64,
++    section_id: i64,
++    lesson: &crate::parser::ParsedLesson,
++    order: usize,
++) -> SqlResult<()> {
++    conn.execute(
++        "INSERT INTO lessons (section_id, title, video_path, sort_order, completed, is_last_watched, duration)
++         VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
++        params![section_id, lesson.title, lesson.video_path, order, (lesson.duration_secs / 60) as i64],
++    )?;
++    let lesson_id = conn.last_insert_rowid();
++
++    // Subtitles
++    for sub in &lesson.subtitles {
++        conn.execute(
++            "INSERT INTO subtitles (lesson_id, path, language, is_positional_match) VALUES (?1, ?2, ?3, ?4)",
++            params![lesson_id, sub.path, sub.language, sub.is_positional_match as i32],
++        )?;
++    }
++
++    // Lesson-level resources
++    for r in &lesson.resources {
++        let rt = format!("{:?}", r.resource_type).to_lowercase();
++        conn.execute(
++            "INSERT INTO resources (course_id, lesson_id, title, path, resource_type) VALUES (?1, ?2, ?3, ?4, ?5)",
++            params![course_id, lesson_id, r.title, r.path, rt],
++        )?;
++    }
++    Ok(())
++}
++
+ pub fn get_all_courses(conn: &Connection) -> SqlResult<Vec<Course>> {
+     let mut stmt = conn.prepare(
+         "SELECT c.id, c.title, c.author, c.accent_color, c.category, c.folder_path,
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index f580794..418141d 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -2,6 +2,7 @@ mod commands;
+ mod db;
+ mod drive_protocol;
+ mod google;
++mod local_lessons;
+ mod parser;
+ mod playback;
+ mod remote;
+diff --git a/src-tauri/src/local_lessons.rs b/src-tauri/src/local_lessons.rs
+new file mode 100644
+index 0000000..8fa3888
+--- /dev/null
++++ b/src-tauri/src/local_lessons.rs
+@@ -0,0 +1,168 @@
++use std::collections::{HashMap, HashSet};
++use std::path::Path;
++
++use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
++
++use crate::db;
++use crate::parser::ParsedCourse;
++
++pub(crate) fn add_missing(
++    conn: &Connection,
++    course_id: i64,
++    parsed: &ParsedCourse,
++) -> rusqlite::Result<()> {
++    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
++    let root: Option<String> = tx
++        .query_row(
++            "SELECT folder_path FROM courses WHERE id = ?1 AND source_type = 'local'",
++            [course_id],
++            |row| row.get(0),
++        )
++        .optional()?;
++    if root.as_deref() != Some(parsed.folder_path.as_str()) {
++        return Ok(());
++    }
++    let Some(existing) = db::get_course_detail(&tx, course_id)? else {
++        return Ok(());
++    };
++    let paths: HashMap<&str, i64> = existing
++        .sections
++        .iter()
++        .flat_map(|section| {
++            section
++                .lessons
++                .iter()
++                .map(move |lesson| (lesson.video_path.as_str(), section.id))
++        })
++        .collect();
++    let mut known_videos: HashSet<&str> = paths.keys().copied().collect();
++    let mut known_resources: HashSet<String> = existing
++        .resources
++        .into_iter()
++        .map(|resource| resource.path)
++        .collect();
++
++    let mut section_order: usize = tx.query_row(
++        "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM sections WHERE course_id = ?1",
++        [course_id],
++        |row| row.get(0),
++    )?;
++    for section in &parsed.sections {
++        let additions: Vec<_> = section
++            .lessons
++            .iter()
++            .filter(|lesson| {
++                let path = Path::new(&lesson.video_path);
++                path.starts_with(&parsed.folder_path)
++                    && !known_videos.contains(lesson.video_path.as_str())
++                    && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
++            })
++            .collect();
++        if additions.is_empty() {
++            continue;
++        }
++        let matching: HashSet<i64> = section
++            .lessons
++            .iter()
++            .filter_map(|lesson| paths.get(lesson.video_path.as_str()).copied())
++            .collect();
++        let section_id = if matching.len() == 1 {
++            matching.into_iter().next().unwrap()
++        } else if let [id] = existing
++            .sections
++            .iter()
++            .filter(|previous| previous.title == section.title)
++            .map(|previous| previous.id)
++            .collect::<Vec<_>>()
++            .as_slice()
++        {
++            *id
++        } else {
++            tx.execute(
++                "INSERT INTO sections (course_id, title, sort_order) VALUES (?1, ?2, ?3)",
++                params![course_id, section.title, section_order],
++            )?;
++            section_order += 1;
++            tx.last_insert_rowid()
++        };
++        let mut lesson_order: usize = tx.query_row(
++            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM lessons WHERE section_id = ?1",
++            [section_id],
++            |row| row.get(0),
++        )?;
++        for lesson in additions {
++            if !known_videos.insert(lesson.video_path.as_str()) {
++                continue;
++            }
++            let mut lesson = lesson.clone();
++            lesson
++                .resources
++                .retain(|resource| known_resources.insert(resource.path.clone()));
++            db::insert_parsed_lesson(&tx, course_id, section_id, &lesson, lesson_order)?;
++            lesson_order += 1;
++        }
++    }
++
++    tx.commit()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::parser;
++
++    #[test]
++    fn adds_five_modules_to_an_existing_welcome_lesson_without_importing_stock() {
++        let temp = std::env::temp_dir().join(format!("ckourse-modules-{}", uuid::Uuid::new_v4()));
++        let root = temp.join("Cinematic Academy");
++        std::fs::create_dir_all(&root).unwrap();
++        std::fs::write(root.join("Welcome.ts"), b"fixture").unwrap();
++        let conn = db::init_db(&temp.join("db")).unwrap();
++        let parsed = parser::parse_folder(&root).unwrap();
++        let config = db::SaveCourseInput {
++            title: "Cinematic Academy".into(),
++            author: String::new(),
++            accent_color: "#61DAFB".into(),
++            category: "other".into(),
++        };
++        let id = db::save_parsed_course(&conn, &parsed, &config).unwrap();
++        let before = db::get_course_detail(&conn, id).unwrap().unwrap();
++        let welcome = &before.sections[0].lessons[0];
++        db::toggle_lesson_completed(&conn, welcome.id).unwrap();
++        db::save_lesson_position(&conn, welcome.id, 37.25).unwrap();
++        for (module, count) in [3, 3, 4, 6, 5].into_iter().enumerate() {
++            let dir = root.join(format!("Module {} - Editing", module + 1));
++            std::fs::create_dir(&dir).unwrap();
++            for lesson in 1..=count {
++                std::fs::write(dir.join(format!("{lesson:02} Lesson.ts")), b"fixture").unwrap();
++            }
++        }
++        let assets = root.join("Assets");
++        std::fs::create_dir(&assets).unwrap();
++        std::fs::write(assets.join("Film Grain.mov"), b"fixture").unwrap();
++        let known = HashSet::from([welcome.video_path.clone()]);
++        let refresh = parser::parse_folder_for_refresh(&root, &known).unwrap();
++        for _ in 0..2 {
++            add_missing(&conn, id, &refresh).unwrap();
++            let detail = db::get_course_detail(&conn, id).unwrap().unwrap();
++            assert_eq!(
++                detail
++                    .sections
++                    .iter()
++                    .map(|section| section.lessons.len())
++                    .collect::<Vec<_>>(),
++                [1, 3, 3, 4, 6, 5]
++            );
++            let restored = &detail.sections[0].lessons[0];
++            assert_eq!(restored.id, welcome.id);
++            assert!(restored.completed);
++            assert_eq!(restored.last_position, 37.25);
++            assert!(!detail
++                .sections
++                .iter()
++                .any(|section| section.title == "Assets"));
++        }
++        drop(conn);
++        std::fs::remove_dir_all(temp).unwrap();
++    }
++}
+diff --git a/src-tauri/src/parser.rs b/src-tauri/src/parser.rs
+index 9387b47..16f6538 100644
+--- a/src-tauri/src/parser.rs
++++ b/src-tauri/src/parser.rs
+@@ -1,5 +1,5 @@
+ use serde::{Deserialize, Serialize};
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::fs;
+ use std::path::{Path, PathBuf};
+ 
+@@ -161,6 +161,20 @@ impl Ord for SortKey {
+ // --- Main parse function ---
+ 
+ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
++    parse_local_folder(folder_path, None)
++}
++
++pub(crate) fn parse_folder_for_refresh(
++    folder_path: &Path,
++    known_videos: &HashSet<String>,
++) -> Result<ParsedCourse, String> {
++    parse_local_folder(folder_path, Some(known_videos))
++}
++
++fn parse_local_folder(
++    folder_path: &Path,
++    known_videos: Option<&HashSet<String>>,
++) -> Result<ParsedCourse, String> {
+     if !folder_path.is_dir() {
+         return Err("Path is not a directory".to_string());
+     }
+@@ -210,7 +224,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+ 
+     // Determine pattern — exclude subtitle-only folders from structure detection
+     let has_root_videos = !root_videos.is_empty();
+-    let content_folders: Vec<&FolderEntry> = root_folders.iter().filter(|f| !is_subtitle_folder(&f.name)).collect();
++    let content_folders: Vec<&FolderEntry> = root_folders.iter().filter(|f| !is_subtitle_folder(&f.name) && !is_refresh_asset_folder(f, known_videos.is_some())).collect();
+     let has_subfolders = !content_folders.is_empty();
+     let subfolders_have_videos = content_folders.iter().any(|f| folder_has_videos(&f.path));
+ 
+@@ -220,7 +234,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+ 
+     if has_root_videos && !has_subfolders {
+         // Pattern 1: Flat
+-        let (lessons, positional) = build_lessons_from_files(&root_videos, &all_root_subtitles, &root_other, folder_path);
++        let (lessons, positional) = build_lessons_from_files(&root_videos, &all_root_subtitles, &root_other, known_videos);
+         used_positional_subtitle = positional;
+         sections = vec![ParsedSection {
+             title: title.clone(),
+@@ -249,7 +263,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+                 .filter(|f| !is_video(&f.extension) && !is_subtitle(&f.extension) && !is_hidden(&f.name) && !is_metadata_file(&f.extension))
+                 .collect();
+ 
+-            let content_sub_folders: Vec<&FolderEntry> = sub_folders.iter().filter(|f| !is_subtitle_folder(&f.name)).collect();
++            let content_sub_folders: Vec<&FolderEntry> = sub_folders.iter().filter(|f| !is_subtitle_folder(&f.name) && !is_refresh_asset_folder(f, known_videos.is_some())).collect();
+ 
+             if sub_videos.is_empty() && !content_sub_folders.is_empty() {
+                 // Pattern 3: Two levels — subsections contain videos
+@@ -275,7 +289,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+                         continue;
+                     }
+ 
+-                    let (lessons, positional) = build_lessons_from_files(&ss_videos, &ss_subtitles, &ss_other, &sub_folder.path);
++                    let (lessons, positional) = build_lessons_from_files(&ss_videos, &ss_subtitles, &ss_other, known_videos);
+                     if positional {
+                         used_positional_subtitle = true;
+                     }
+@@ -289,7 +303,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+                 }
+             } else if !sub_videos.is_empty() {
+                 // Pattern 2: Direct section with videos
+-                let (lessons, positional) = build_lessons_from_files(&sub_videos, &sub_subtitles, &sub_other, &folder.path);
++                let (lessons, positional) = build_lessons_from_files(&sub_videos, &sub_subtitles, &sub_other, known_videos);
+                 if positional {
+                     used_positional_subtitle = true;
+                 }
+@@ -323,7 +337,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+         sections = Vec::new();
+ 
+         // Root videos become a virtual section
+-        let (root_lessons, positional) = build_lessons_from_files(&root_videos, &all_root_subtitles, &root_other, folder_path);
++        let (root_lessons, positional) = build_lessons_from_files(&root_videos, &all_root_subtitles, &root_other, known_videos);
+         if positional {
+             used_positional_subtitle = true;
+         }
+@@ -357,7 +371,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
+                 continue;
+             }
+ 
+-            let (lessons, positional) = build_lessons_from_files(&sub_videos, &sub_subtitles, &sub_other, &folder.path);
++            let (lessons, positional) = build_lessons_from_files(&sub_videos, &sub_subtitles, &sub_other, known_videos);
+             if positional {
+                 used_positional_subtitle = true;
+             }
+@@ -506,7 +520,7 @@ fn build_lessons_from_files(
+     videos: &[&FileEntry],
+     subtitles: &[&FileEntry],
+     other_files: &[&FileEntry],
+-    _folder_path: &Path,
++    known_videos: Option<&HashSet<String>>,
+ ) -> (Vec<ParsedLesson>, bool) {
+     let mut sorted_videos: Vec<&&FileEntry> = videos.iter().collect();
+ 
+@@ -575,6 +589,9 @@ fn build_lessons_from_files(
+             .map(|path| {
+                 let bin = &ffprobe_bin;
+                 scope.spawn(move || {
++                    if known_videos.is_some_and(|known| known.contains(path.to_string_lossy().as_ref())) {
++                        return (0, Vec::new());
++                    }
+                     let duration = probe_video_duration(path);
+                     let embedded = probe_embedded_subtitles(path, bin);
+                     (duration, embedded)
+@@ -696,6 +713,13 @@ fn is_code_folder(name: &str) -> bool {
+     CODE_FOLDER_NAMES.contains(&name.to_lowercase().as_str())
+ }
+ 
++fn is_refresh_asset_folder(folder: &FolderEntry, refreshing: bool) -> bool {
++    refreshing && (matches!(
++        folder.name.to_ascii_lowercase().as_str(),
++        "assets" | "course assets" | "footage" | "stock footage" | "resources" | "course resources" | "project files"
++    ) || fs::symlink_metadata(&folder.path).is_ok_and(|meta| meta.is_symlink()))
++}
++
+ fn is_subtitle_folder(name: &str) -> bool {
+     SUBTITLE_FOLDER_NAMES.contains(&name.to_lowercase().as_str())
+ }
+diff --git a/src/lib/store.ts b/src/lib/store.ts
+index 63db16d..4aa6af7 100644
+--- a/src/lib/store.ts
++++ b/src/lib/store.ts
+@@ -43,8 +43,9 @@ export async function getCourse(courseId: number): Promise<Course | null> {
+ 
+ export async function getCourseDetail(
+   courseId: number,
++  refreshLocalFiles = false,
+ ): Promise<CourseDetail | null> {
+-  return invoke<CourseDetail | null>("get_course_detail", { courseId });
++  return invoke<CourseDetail | null>("get_course_detail", { courseId, refreshLocalFiles });
+ }
+ 
+ export async function importCourse(
+diff --git a/src/pages/CourseDetail.tsx b/src/pages/CourseDetail.tsx
+index bc6b07e..37f250e 100644
+--- a/src/pages/CourseDetail.tsx
++++ b/src/pages/CourseDetail.tsx
+@@ -78,20 +78,19 @@ export function CourseDetail({ className }: CourseDetailProps) {
+   const [loadError, setLoadError] = useState(false);
+   const [editing, setEditing] = useState(false);
+ 
+-  const reload = useCallback(() => {
+-    if (!isValidId) return Promise.resolve();
+-    return Promise.all([getCourse(numericId), getCourseDetail(numericId)]).then(
+-      ([c, d]) => {
+-        setCourse(c);
+-        setCourseData(d);
+-        setLoadError(false);
+-      },
+-    );
++  const reload = useCallback(async (refreshLocalFiles = false) => {
++    if (!isValidId) return;
++    const [c, d] = refreshLocalFiles
++      ? await getCourseDetail(numericId, true).then(async (detail) => [await getCourse(numericId), detail] as const)
++      : await Promise.all([getCourse(numericId), getCourseDetail(numericId)]);
++    setCourse(c);
++    setCourseData(d);
++    setLoadError(false);
+   }, [numericId, isValidId]);
+ 
+   const initialLoad = useCallback(() => {
+     setLoading(true);
+-    reload()
++    reload(true)
+       .catch((err) => {
+         reportError(err, "CourseDetail.load", { courseId: numericId });
+         setLoadError(true);
+@@ -113,7 +112,7 @@ export function CourseDetail({ className }: CourseDetailProps) {
+       hasMountedRef.current = true;
+       return;
+     }
+-    reload();
++    reload(true);
+   }, [isVisible, reload]);
+ 
+   if (loading) {
